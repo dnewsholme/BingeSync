@@ -61,6 +61,52 @@ pub fn start_session_reaper_worker(state: AppState) -> tokio::task::JoinHandle<(
     })
 }
 
+/// Polls active `playing` sessions every 30s to keep `active_sessions` and `in_progress`
+/// scrobbles up to date even when no client has the Now Watching UI open.
+pub fn start_active_session_progress_worker(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+
+        loop {
+            if let Ok(mut sessions) = sqlx::query_as::<_, crate::models::ActiveSession>(
+                "SELECT * FROM active_sessions WHERE state = 'playing'",
+            )
+            .fetch_all(&state.pool)
+            .await
+            {
+                let now = chrono::Utc::now();
+                let now_str = now.to_rfc3339();
+                for sess in &mut sessions {
+                    let is_plex = sess.source.as_deref().map(|s| s == "plex").unwrap_or(true);
+                    let refreshed = if is_plex {
+                        crate::api::now_playing::refresh_plex_session_from_server(&state, sess, &now_str).await
+                    } else {
+                        false
+                    };
+                    if !refreshed {
+                        let prev_offset = sess.view_offset_ms;
+                        crate::api::now_playing::interpolate_playing_offset(sess, now);
+                        if sess.view_offset_ms != prev_offset {
+                            sess.updated_at = now_str.clone();
+                            let _ = sqlx::query(
+                                "UPDATE active_sessions SET view_offset_ms = ?, updated_at = ? WHERE id = ?",
+                            )
+                            .bind(sess.view_offset_ms)
+                            .bind(&sess.updated_at)
+                            .bind(&sess.id)
+                            .execute(&state.pool)
+                            .await;
+                        }
+                    }
+                    crate::api::now_playing::sync_active_session_scrobble(&state, sess).await;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    })
+}
+
 /// Scans the disk image cache directory and deletes unreferenced orphaned poster files.
 pub async fn run_image_prune(state: &AppState) -> Result<String, String> {
     state.log_buffer.push("INFO", "bingesync::tasks::image_prune", "Scanning disk image cache for orphaned poster files... [task=image_prune]");

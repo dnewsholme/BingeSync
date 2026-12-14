@@ -67,7 +67,7 @@ fn entry_matches_session(entry: &serde_json::Value, session: &ActiveSession) -> 
     true
 }
 
-async fn refresh_plex_session_from_server(
+pub(crate) async fn refresh_plex_session_from_server(
     state: &AppState,
     session: &mut ActiveSession,
     now_str: &str,
@@ -156,7 +156,7 @@ async fn refresh_plex_session_from_server(
     true
 }
 
-fn interpolate_playing_offset(session: &mut ActiveSession, now: chrono::DateTime<Utc>) {
+pub(crate) fn interpolate_playing_offset(session: &mut ActiveSession, now: chrono::DateTime<Utc>) {
     if session.state != "playing" {
         return;
     }
@@ -172,6 +172,130 @@ fn interpolate_playing_offset(session: &mut ActiveSession, now: chrono::DateTime
         estimated = estimated.min(session.duration_ms);
     }
     session.view_offset_ms = estimated;
+}
+
+/// Create or update an `in_progress` (or `completed`) scrobble from a live active session
+/// once playback has reached the minimum watch threshold (>= 1 minute for normal items).
+pub(crate) async fn sync_active_session_scrobble(state: &AppState, session: &ActiveSession) {
+    let min_watch_ms = if session.duration_ms > 0 && session.duration_ms < 60_000 {
+        1_000
+    } else {
+        60_000
+    };
+    if session.view_offset_ms < min_watch_ms {
+        return;
+    }
+
+    let threshold = state.get_effective_scrobble_threshold().await;
+    let progress_percent = if session.duration_ms > 0 {
+        ((session.view_offset_ms as f64 / session.duration_ms as f64) * 100.0).round() as i64
+    } else {
+        0
+    }
+    .clamp(0, 100);
+    let is_completed = session.duration_ms > 0 && progress_percent >= threshold;
+    let watch_status = if is_completed { "completed" } else { "in_progress" };
+
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let today_prefix = if now_str.len() >= 10 { &now_str[..10] } else { "" };
+    let six_hours_ago_str = (now - chrono::Duration::hours(6)).to_rfc3339();
+
+    let existing = crate::api::webhooks::find_existing_webhook_scrobble(
+        &state.pool,
+        &session.user_id,
+        &session.media_type,
+        &session.title,
+        session.grandparent_title.as_deref(),
+        session.season_number,
+        session.episode_number,
+        None,
+        None,
+        today_prefix,
+        &six_hours_ago_str,
+    )
+    .await;
+
+    if let Some(existing) = existing {
+        let (final_status, final_progress, final_offset, effective_duration) =
+            crate::api::webhooks::compute_existing_scrobble_progress(
+                &existing,
+                session.duration_ms,
+                session.view_offset_ms,
+                progress_percent,
+                is_completed,
+                false,
+                threshold,
+            );
+
+        let _ = sqlx::query(
+            r#"
+            UPDATE scrobbles
+            SET watch_status = ?,
+                progress_percent = ?,
+                view_offset_ms = ?,
+                duration_ms = COALESCE(NULLIF(?, 0), duration_ms),
+                watched_at = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(final_status)
+        .bind(final_progress)
+        .bind(final_offset)
+        .bind(effective_duration)
+        .bind(&now_str)
+        .bind(&existing.id)
+        .execute(&state.pool)
+        .await;
+    } else {
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let duration_to_insert = if session.duration_ms > 0 {
+            Some(session.duration_ms)
+        } else {
+            None
+        };
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO scrobbles (
+                id, user_id, title, media_type, grandparent_title,
+                season_number, episode_number, year, thumb_url, duration_ms,
+                watch_status, progress_percent, view_offset_ms,
+                source, source_user, player_name, device_name, platform, is_local,
+                resolution, hdr_format, audio_codec, audio_channels, video_codec, content_rating,
+                watched_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&new_id)
+        .bind(&session.user_id)
+        .bind(&session.title)
+        .bind(&session.media_type)
+        .bind(&session.grandparent_title)
+        .bind(session.season_number)
+        .bind(session.episode_number)
+        .bind(session.year)
+        .bind(&session.thumb_url)
+        .bind(duration_to_insert)
+        .bind(watch_status)
+        .bind(progress_percent)
+        .bind(session.view_offset_ms)
+        .bind(&session.source)
+        .bind(&session.source_user)
+        .bind(&session.player_name)
+        .bind(&session.device_name)
+        .bind(&session.platform)
+        .bind(session.is_local)
+        .bind(&session.resolution)
+        .bind(&session.hdr_format)
+        .bind(&session.audio_codec)
+        .bind(&session.audio_channels)
+        .bind(&session.video_codec)
+        .bind(&session.content_rating)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&state.pool)
+        .await;
+    }
 }
 
 pub async fn get_now_playing(
@@ -205,7 +329,9 @@ pub async fn get_now_playing(
             false
         };
 
-        if !refreshed {
+        if refreshed {
+            sync_active_session_scrobble(&state, sess).await;
+        } else {
             interpolate_playing_offset(sess, now);
         }
     }

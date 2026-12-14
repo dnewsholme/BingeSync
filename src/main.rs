@@ -137,6 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _tautulli_sync_worker = bingesync::api::tautulli_sync::start_tautulli_sync_worker(worker_state.clone());
         let _media_sync_worker = bingesync::api::media_writeback::start_media_sync_worker(worker_state.clone());
         let _session_reaper_worker = bingesync::api::maintenance_tasks::start_session_reaper_worker(worker_state.clone());
+        let _active_session_progress_worker = bingesync::api::maintenance_tasks::start_active_session_progress_worker(worker_state.clone());
         let _image_prune_worker = bingesync::api::maintenance_tasks::start_image_prune_worker(worker_state.clone());
         let _duplicate_pruner_worker = bingesync::api::maintenance_tasks::start_duplicate_pruner_worker(worker_state.clone());
         let _metadata_backfill_worker = bingesync::api::maintenance_tasks::start_metadata_backfill_worker(worker_state.clone());

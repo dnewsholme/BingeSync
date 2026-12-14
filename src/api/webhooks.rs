@@ -219,8 +219,8 @@ pub async fn check_is_rewatch(
 }
 
 #[derive(sqlx::FromRow)]
-struct ExistingScrobbleMatch {
-    id: String,
+pub(crate) struct ExistingScrobbleMatch {
+    pub(crate) id: String,
     watch_status: Option<String>,
     progress_percent: Option<i64>,
     view_offset_ms: Option<i64>,
@@ -763,7 +763,8 @@ fn should_record_webhook_scrobble(
     true
 }
 
-async fn find_existing_webhook_scrobble(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn find_existing_webhook_scrobble(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     media_type: &str,
@@ -839,7 +840,7 @@ async fn find_existing_webhook_scrobble(
     }
 }
 
-fn compute_existing_scrobble_progress(
+pub(crate) fn compute_existing_scrobble_progress(
     existing: &ExistingScrobbleMatch,
     incoming_duration_val: i64,
     incoming_offset_val: i64,
