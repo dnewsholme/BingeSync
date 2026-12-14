@@ -71,7 +71,7 @@ pub fn start_active_session_progress_worker(state: AppState) -> tokio::task::Joi
             crate::api::now_playing::discover_active_sessions_from_servers(&state).await;
 
             if let Ok(mut sessions) = sqlx::query_as::<_, crate::models::ActiveSession>(
-                "SELECT * FROM active_sessions WHERE state = 'playing'",
+                "SELECT * FROM active_sessions",
             )
             .fetch_all(&state.pool)
             .await
@@ -79,26 +79,39 @@ pub fn start_active_session_progress_worker(state: AppState) -> tokio::task::Joi
                 let now = chrono::Utc::now();
                 let now_str = now.to_rfc3339();
                 for sess in &mut sessions {
-                    let refreshed = crate::api::now_playing::refresh_active_session_from_server(
+                    match crate::api::now_playing::refresh_active_session_from_server(
                         &state, sess, &now_str,
                     )
-                    .await;
-                    if !refreshed {
-                        let prev_offset = sess.view_offset_ms;
-                        crate::api::now_playing::interpolate_playing_offset(sess, now);
-                        if sess.view_offset_ms != prev_offset {
-                            sess.updated_at = now_str.clone();
-                            let _ = sqlx::query(
-                                "UPDATE active_sessions SET view_offset_ms = ?, updated_at = ? WHERE id = ?",
-                            )
-                            .bind(sess.view_offset_ms)
-                            .bind(&sess.updated_at)
-                            .bind(&sess.id)
-                            .execute(&state.pool)
-                            .await;
+                    .await
+                    {
+                        crate::api::now_playing::SessionRefreshResult::Updated => {
+                            crate::api::now_playing::sync_active_session_scrobble(&state, sess).await;
+                        }
+                        crate::api::now_playing::SessionRefreshResult::NotFoundOnServer => {
+                            let _ = sqlx::query("DELETE FROM active_sessions WHERE id = ?")
+                                .bind(&sess.id)
+                                .execute(&state.pool)
+                                .await;
+                        }
+                        crate::api::now_playing::SessionRefreshResult::Unavailable => {
+                            if sess.state == "playing" {
+                                let prev_offset = sess.view_offset_ms;
+                                crate::api::now_playing::interpolate_playing_offset(sess, now);
+                                if sess.view_offset_ms != prev_offset {
+                                    sess.updated_at = now_str.clone();
+                                    let _ = sqlx::query(
+                                        "UPDATE active_sessions SET view_offset_ms = ?, updated_at = ? WHERE id = ?",
+                                    )
+                                    .bind(sess.view_offset_ms)
+                                    .bind(&sess.updated_at)
+                                    .bind(&sess.id)
+                                    .execute(&state.pool)
+                                    .await;
+                                }
+                                crate::api::now_playing::sync_active_session_scrobble(&state, sess).await;
+                            }
                         }
                     }
-                    crate::api::now_playing::sync_active_session_scrobble(&state, sess).await;
                 }
             }
 

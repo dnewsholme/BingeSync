@@ -11,6 +11,13 @@ use crate::{
     models::ActiveSession,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionRefreshResult {
+    Updated,
+    NotFoundOnServer,
+    Unavailable,
+}
+
 fn json_value_to_pos_i64(v: Option<&serde_json::Value>) -> Option<i64> {
     v.and_then(|val| {
         val.as_i64()
@@ -143,18 +150,18 @@ pub(crate) async fn refresh_plex_session_from_server(
     state: &AppState,
     session: &mut ActiveSession,
     now_str: &str,
-) -> bool {
+) -> SessionRefreshResult {
     let Some(plex_url) = crate::api::user_settings::get_user_setting(&state.pool, &session.user_id, "plex_url").await else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     let Some(plex_token) = crate::api::user_settings::get_user_setting(&state.pool, &session.user_id, "plex_api_key").await else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     if plex_url.trim().is_empty() || plex_token.trim().is_empty() {
-        return false;
+        return SessionRefreshResult::Unavailable;
     }
     if crate::api::ssrf::validate_integration_url(&plex_url).is_err() {
-        return false;
+        return SessionRefreshResult::Unavailable;
     }
 
     let base_url = plex_url.trim().trim_end_matches('/');
@@ -162,7 +169,7 @@ pub(crate) async fn refresh_plex_session_from_server(
         .timeout(std::time::Duration::from_millis(1500))
         .build()
     else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
 
     let Ok(resp) = client
@@ -172,29 +179,30 @@ pub(crate) async fn refresh_plex_session_from_server(
         .send()
         .await
     else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     if !resp.status().is_success() {
-        return false;
+        return SessionRefreshResult::Unavailable;
     }
 
     let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
-    let Some(entries) = json
-        .get("MediaContainer")
-        .and_then(|mc| mc.get("Metadata"))
+    let Some(mc) = json.get("MediaContainer") else {
+        return SessionRefreshResult::Unavailable;
+    };
+    let entries = mc
+        .get("Metadata")
         .and_then(|m| m.as_array())
-    else {
-        return false;
-    };
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
 
     let Some(matched) = entries.iter().find(|e| entry_matches_session(e, session)) else {
-        return false;
+        return SessionRefreshResult::NotFoundOnServer;
     };
 
     let Some(live_offset) = json_value_to_pos_i64(matched.get("viewOffset")) else {
-        return false;
+        return SessionRefreshResult::Updated;
     };
     let live_duration = json_value_to_pos_i64(matched.get("duration")).unwrap_or(session.duration_ms);
     let live_state = match matched
@@ -208,7 +216,7 @@ pub(crate) async fn refresh_plex_session_from_server(
     };
 
     update_session_snapshot(state, session, live_offset, live_duration, &live_state, now_str).await;
-    true
+    SessionRefreshResult::Updated
 }
 
 async fn refresh_jellyfin_emby_session_from_server(
@@ -216,23 +224,23 @@ async fn refresh_jellyfin_emby_session_from_server(
     session: &mut ActiveSession,
     now_str: &str,
     source: &str,
-) -> bool {
+) -> SessionRefreshResult {
     let (url_key, token_key) = if source == "emby" {
         ("emby_url", "emby_api_key")
     } else {
         ("jellyfin_url", "jellyfin_api_key")
     };
     let Some(server_url) = crate::api::user_settings::get_user_setting(&state.pool, &session.user_id, url_key).await else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     let Some(api_key) = crate::api::user_settings::get_user_setting(&state.pool, &session.user_id, token_key).await else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     if server_url.trim().is_empty() || api_key.trim().is_empty() {
-        return false;
+        return SessionRefreshResult::Unavailable;
     }
     if crate::api::ssrf::validate_integration_url(&server_url).is_err() {
-        return false;
+        return SessionRefreshResult::Unavailable;
     }
 
     let base_url = server_url.trim().trim_end_matches('/');
@@ -240,7 +248,7 @@ async fn refresh_jellyfin_emby_session_from_server(
         .timeout(std::time::Duration::from_millis(1500))
         .build()
     else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
 
     let Ok(resp) = client
@@ -250,23 +258,23 @@ async fn refresh_jellyfin_emby_session_from_server(
         .send()
         .await
     else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     if !resp.status().is_success() {
-        return false;
+        return SessionRefreshResult::Unavailable;
     }
 
     let Ok(entries) = resp.json::<Vec<serde_json::Value>>().await else {
-        return false;
+        return SessionRefreshResult::Unavailable;
     };
     let Some(matched) = entries.iter().find(|e| entry_matches_jellyfin_session(e, session)) else {
-        return false;
+        return SessionRefreshResult::NotFoundOnServer;
     };
 
     let Some(pos_ticks) = json_value_to_pos_i64(
         matched.get("PlayState").and_then(|ps| ps.get("PositionTicks")),
     ) else {
-        return false;
+        return SessionRefreshResult::Updated;
     };
     let live_offset = pos_ticks / 10_000;
     let live_duration = json_value_to_pos_i64(
@@ -285,7 +293,7 @@ async fn refresh_jellyfin_emby_session_from_server(
     };
 
     update_session_snapshot(state, session, live_offset, live_duration, &live_state, now_str).await;
-    true
+    SessionRefreshResult::Updated
 }
 
 /// Refreshes an active session from its configured media server (Plex, Jellyfin, or Emby).
@@ -293,12 +301,12 @@ pub(crate) async fn refresh_active_session_from_server(
     state: &AppState,
     session: &mut ActiveSession,
     now_str: &str,
-) -> bool {
+) -> SessionRefreshResult {
     match session.source.as_deref() {
         Some("jellyfin") => refresh_jellyfin_emby_session_from_server(state, session, now_str, "jellyfin").await,
         Some("emby") => refresh_jellyfin_emby_session_from_server(state, session, now_str, "emby").await,
         Some("plex") | None => refresh_plex_session_from_server(state, session, now_str).await,
-        _ => false,
+        _ => SessionRefreshResult::Unavailable,
     }
 }
 
@@ -797,16 +805,26 @@ pub async fn get_now_playing(
             .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() >= 8)
             .unwrap_or(true);
 
-        let refreshed = if stale_for_poll {
+        let refresh_res = if stale_for_poll {
             refresh_active_session_from_server(&state, sess, &now_str).await
         } else {
-            false
+            SessionRefreshResult::Unavailable
         };
 
-        if refreshed {
-            sync_active_session_scrobble(&state, sess).await;
-        } else {
-            interpolate_playing_offset(sess, now);
+        match refresh_res {
+            SessionRefreshResult::Updated => {
+                sync_active_session_scrobble(&state, sess).await;
+            }
+            SessionRefreshResult::NotFoundOnServer => {
+                let _ = sqlx::query("DELETE FROM active_sessions WHERE id = ?")
+                    .bind(&sess.id)
+                    .execute(&state.pool)
+                    .await;
+                session = None;
+            }
+            SessionRefreshResult::Unavailable => {
+                interpolate_playing_offset(sess, now);
+            }
         }
     }
 
