@@ -302,6 +302,335 @@ pub(crate) async fn refresh_active_session_from_server(
     }
 }
 
+fn username_allowed(configured: Option<&str>, user_title: Option<&str>, user_id: Option<&str>) -> bool {
+    let Some(cfg) = configured.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let allowed: Vec<&str> = cfg.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if allowed.is_empty() {
+        return true;
+    }
+    let title_match = user_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| allowed.iter().any(|a| a.eq_ignore_ascii_case(t)))
+        .unwrap_or(false);
+    let id_match = user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| allowed.iter().any(|a| a.eq_ignore_ascii_case(id)))
+        .unwrap_or(false);
+    title_match || id_match
+}
+
+async fn insert_discovered_session(
+    state: &AppState,
+    sess: &ActiveSession,
+) {
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO active_sessions (
+            id, user_id, player_title, title, media_type, grandparent_title,
+            season_number, episode_number, year, thumb_url, state,
+            source, source_user,
+            player_name, device_name, platform, is_local,
+            resolution, hdr_format, audio_codec, audio_channels, video_codec, content_rating,
+            view_offset_ms, duration_ms, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+    )
+    .bind(&sess.id)
+    .bind(&sess.user_id)
+    .bind(&sess.player_title)
+    .bind(&sess.title)
+    .bind(&sess.media_type)
+    .bind(&sess.grandparent_title)
+    .bind(sess.season_number)
+    .bind(sess.episode_number)
+    .bind(sess.year)
+    .bind(&sess.thumb_url)
+    .bind(&sess.state)
+    .bind(&sess.source)
+    .bind(&sess.source_user)
+    .bind(&sess.player_name)
+    .bind(&sess.device_name)
+    .bind(&sess.platform)
+    .bind(sess.is_local)
+    .bind(&sess.resolution)
+    .bind(&sess.hdr_format)
+    .bind(&sess.audio_codec)
+    .bind(&sess.audio_channels)
+    .bind(&sess.video_codec)
+    .bind(&sess.content_rating)
+    .bind(sess.view_offset_ms)
+    .bind(sess.duration_ms)
+    .bind(&sess.updated_at)
+    .execute(&state.pool)
+    .await;
+}
+
+async fn discover_plex_session_for_user(
+    state: &AppState,
+    user_id: &str,
+    now_str: &str,
+) -> Option<ActiveSession> {
+    let plex_url = crate::api::user_settings::get_user_setting(&state.pool, user_id, "plex_url").await?;
+    let plex_token = crate::api::user_settings::get_user_setting(&state.pool, user_id, "plex_api_key").await?;
+    if plex_url.trim().is_empty() || plex_token.trim().is_empty() {
+        return None;
+    }
+    if crate::api::ssrf::validate_integration_url(&plex_url).is_err() {
+        return None;
+    }
+    let configured_user = crate::api::user_settings::get_user_setting(&state.pool, user_id, "plex_username").await;
+
+    let base_url = plex_url.trim().trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(format!("{}/status/sessions", base_url))
+        .header("Accept", "application/json")
+        .header("X-Plex-Token", plex_token.trim())
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    let entries = json
+        .get("MediaContainer")
+        .and_then(|mc| mc.get("Metadata"))
+        .and_then(|m| m.as_array())?;
+
+    for entry in entries {
+        let u_title = entry.get("User").and_then(|u| u.get("title")).and_then(|v| v.as_str());
+        let u_id_str = entry.get("User").and_then(|u| u.get("id")).and_then(|v| {
+            v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
+        if !username_allowed(configured_user.as_deref(), u_title, u_id_str.as_deref()) {
+            continue;
+        }
+        let player_state = entry
+            .get("Player")
+            .and_then(|p| p.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("playing");
+        if player_state == "stopped" {
+            continue;
+        }
+        let title = entry.get("title").and_then(|v| v.as_str())?.trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let media_type = match entry.get("type").and_then(|v| v.as_str()) {
+            Some("episode") => "episode".to_string(),
+            _ => "movie".to_string(),
+        };
+        let state_str = if player_state == "paused" { "paused" } else { "playing" }.to_string();
+        let player_title = entry
+            .get("Player")
+            .and_then(|p| p.get("title"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let player_name = entry
+            .get("Player")
+            .and_then(|p| p.get("product"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| player_title.clone());
+        let device_name = entry
+            .get("Player")
+            .and_then(|p| p.get("device"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| player_title.clone());
+        let platform = entry
+            .get("Player")
+            .and_then(|p| p.get("platform"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let is_local = entry.get("Player").and_then(|p| p.get("local")).and_then(|v| v.as_bool());
+
+        return Some(ActiveSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            player_title,
+            title,
+            media_type,
+            grandparent_title: entry.get("grandparentTitle").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            season_number: entry.get("parentIndex").and_then(|v| v.as_i64()).map(|n| n as i32),
+            episode_number: entry.get("index").and_then(|v| v.as_i64()).map(|n| n as i32),
+            year: entry.get("year").and_then(|v| v.as_i64()).map(|n| n as i32),
+            thumb_url: None,
+            state: state_str,
+            source: Some("plex".to_string()),
+            source_user: u_title.map(|s| s.to_string()),
+            player_name,
+            device_name,
+            platform,
+            is_local,
+            resolution: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            video_codec: None,
+            content_rating: entry.get("contentRating").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            view_offset_ms: json_value_to_pos_i64(entry.get("viewOffset")).unwrap_or(0),
+            duration_ms: json_value_to_pos_i64(entry.get("duration")).unwrap_or(0),
+            updated_at: now_str.to_string(),
+        });
+    }
+    None
+}
+
+async fn discover_jellyfin_emby_session_for_user(
+    state: &AppState,
+    user_id: &str,
+    now_str: &str,
+    source: &str,
+) -> Option<ActiveSession> {
+    let (url_key, token_key, user_key) = if source == "emby" {
+        ("emby_url", "emby_api_key", "emby_username")
+    } else {
+        ("jellyfin_url", "jellyfin_api_key", "jellyfin_username")
+    };
+    let server_url = crate::api::user_settings::get_user_setting(&state.pool, user_id, url_key).await?;
+    let api_key = crate::api::user_settings::get_user_setting(&state.pool, user_id, token_key).await?;
+    if server_url.trim().is_empty() || api_key.trim().is_empty() {
+        return None;
+    }
+    if crate::api::ssrf::validate_integration_url(&server_url).is_err() {
+        return None;
+    }
+    let configured_user = crate::api::user_settings::get_user_setting(&state.pool, user_id, user_key).await;
+
+    let base_url = server_url.trim().trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let resp = client
+        .get(format!("{}/Sessions", base_url))
+        .header("Accept", "application/json")
+        .header("X-Emby-Token", api_key.trim())
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let entries = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+
+    for entry in entries {
+        let Some(item) = entry.get("NowPlayingItem") else {
+            continue;
+        };
+        let u_name = entry.get("UserName").and_then(|v| v.as_str());
+        let u_id = entry.get("UserId").and_then(|v| v.as_str());
+        if !username_allowed(configured_user.as_deref(), u_name, u_id) {
+            continue;
+        }
+        let title = item.get("Name").and_then(|v| v.as_str())?.trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let media_type = match item.get("Type").and_then(|v| v.as_str()) {
+            Some("Episode") => "episode".to_string(),
+            _ => "movie".to_string(),
+        };
+        let is_paused = entry
+            .get("PlayState")
+            .and_then(|ps| ps.get("IsPaused"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let state_str = if is_paused { "paused" } else { "playing" }.to_string();
+        let view_offset_ms = json_value_to_pos_i64(
+            entry.get("PlayState").and_then(|ps| ps.get("PositionTicks")),
+        )
+        .map(|t| t / 10_000)
+        .unwrap_or(0);
+        let duration_ms = json_value_to_pos_i64(item.get("RunTimeTicks"))
+            .map(|t| t / 10_000)
+            .unwrap_or(0);
+        let device_name = entry.get("DeviceName").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let client_name = entry.get("Client").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+        return Some(ActiveSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user_id.to_string(),
+            player_title: device_name.clone().or_else(|| client_name.clone()),
+            title,
+            media_type,
+            grandparent_title: item.get("SeriesName").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            season_number: item.get("ParentIndexNumber").and_then(|v| v.as_i64()).map(|n| n as i32),
+            episode_number: item.get("IndexNumber").and_then(|v| v.as_i64()).map(|n| n as i32),
+            year: item.get("ProductionYear").and_then(|v| v.as_i64()).map(|n| n as i32),
+            thumb_url: None,
+            state: state_str,
+            source: Some(source.to_string()),
+            source_user: u_name.map(|s| s.to_string()),
+            player_name: client_name,
+            device_name,
+            platform: None,
+            is_local: None,
+            resolution: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_channels: None,
+            video_codec: None,
+            content_rating: item.get("OfficialRating").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            view_offset_ms,
+            duration_ms,
+            updated_at: now_str.to_string(),
+        });
+    }
+    None
+}
+
+/// Discovers active playback sessions from Plex/Jellyfin/Emby for users that currently
+/// have no row in `active_sessions` (e.g. after a BingeSync restart mid-playback).
+pub(crate) async fn discover_active_sessions_from_servers(state: &AppState) {
+    let Ok(user_ids) = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT DISTINCT us.user_id
+        FROM user_settings us
+        WHERE us.key IN ('plex_url', 'jellyfin_url', 'emby_url')
+          AND TRIM(us.value) != ''
+          AND NOT EXISTS (
+              SELECT 1 FROM active_sessions a WHERE a.user_id = us.user_id
+          )
+        "#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    else {
+        return;
+    };
+
+    if user_ids.is_empty() {
+        return;
+    }
+
+    let now_str = Utc::now().to_rfc3339();
+    for uid in user_ids {
+        let discovered = if let Some(s) = discover_plex_session_for_user(state, &uid, &now_str).await {
+            Some(s)
+        } else if let Some(s) = discover_jellyfin_emby_session_for_user(state, &uid, &now_str, "jellyfin").await {
+            Some(s)
+        } else {
+            discover_jellyfin_emby_session_for_user(state, &uid, &now_str, "emby").await
+        };
+
+        if let Some(sess) = discovered {
+            insert_discovered_session(state, &sess).await;
+            sync_active_session_scrobble(state, &sess).await;
+        }
+    }
+}
+
 pub(crate) fn interpolate_playing_offset(session: &mut ActiveSession, now: chrono::DateTime<Utc>) {
     if session.state != "playing" {
         return;
@@ -582,5 +911,14 @@ mod tests {
         let mut paused = sample_session("paused", 10_000, 60_000, "2026-12-11T22:00:00Z");
         interpolate_playing_offset(&mut paused, now);
         assert_eq!(paused.view_offset_ms, 10_000);
+    }
+
+    #[test]
+    fn test_username_allowed_filtering() {
+        assert!(username_allowed(None, Some("anyone"), None));
+        assert!(username_allowed(Some(""), Some("anyone"), None));
+        assert!(username_allowed(Some("alice, bob"), Some("ALICE"), None));
+        assert!(username_allowed(Some("alice, 10001"), None, Some("10001")));
+        assert!(!username_allowed(Some("alice, bob"), Some("charlie"), Some("10003")));
     }
 }

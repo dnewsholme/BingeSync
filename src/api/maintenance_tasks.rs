@@ -68,6 +68,8 @@ pub fn start_active_session_progress_worker(state: AppState) -> tokio::task::Joi
         tokio::time::sleep(Duration::from_secs(15)).await;
 
         loop {
+            crate::api::now_playing::discover_active_sessions_from_servers(&state).await;
+
             if let Ok(mut sessions) = sqlx::query_as::<_, crate::models::ActiveSession>(
                 "SELECT * FROM active_sessions WHERE state = 'playing'",
             )

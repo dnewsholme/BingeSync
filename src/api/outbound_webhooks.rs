@@ -58,7 +58,7 @@ pub fn dispatch_notification(
         let enabled = crate::api::user_settings::get_user_setting(&pool, &user_id, "outbound_webhook_enabled")
             .await
             .map(|s| s == "true" || s == "1")
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         if !enabled {
             return;

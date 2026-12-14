@@ -447,6 +447,9 @@ pub async fn update_user_settings_handler(
     }
     if let Some(enabled) = payload.outbound_webhook_enabled {
         let _ = set_user_setting(&state.pool, &auth.user_id, "outbound_webhook_enabled", if enabled { "true" } else { "false" }).await;
+    } else if let Some(ref url) = payload.outbound_webhook_url {
+        let auto_enabled = if url.trim().is_empty() { "false" } else { "true" };
+        let _ = set_user_setting(&state.pool, &auth.user_id, "outbound_webhook_enabled", auto_enabled).await;
     }
     if let Some(val) = payload.outbound_notify_scrobble {
         let _ = set_user_setting(&state.pool, &auth.user_id, "outbound_notify_scrobble", if val { "true" } else { "false" }).await;
