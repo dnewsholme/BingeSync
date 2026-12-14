@@ -67,6 +67,78 @@ fn entry_matches_session(entry: &serde_json::Value, session: &ActiveSession) -> 
     true
 }
 
+fn entry_matches_jellyfin_session(entry: &serde_json::Value, session: &ActiveSession) -> bool {
+    let Some(item) = entry.get("NowPlayingItem") else {
+        return false;
+    };
+    let title_matches = item
+        .get("Name")
+        .and_then(|v| v.as_str())
+        .map(|t| t.trim().eq_ignore_ascii_case(session.title.trim()))
+        .unwrap_or(false);
+    if !title_matches {
+        return false;
+    }
+
+    if let Some(ref gp) = session.grandparent_title {
+        let entry_gp = item
+            .get("SeriesName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !entry_gp.eq_ignore_ascii_case(gp.trim()) {
+            return false;
+        }
+    }
+
+    if let Some(ref src_user) = session.source_user {
+        let user_name = entry
+            .get("UserName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let user_id = entry
+            .get("UserId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !user_name.eq_ignore_ascii_case(src_user.trim())
+            && !user_id.eq_ignore_ascii_case(src_user.trim())
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+async fn update_session_snapshot(
+    state: &AppState,
+    session: &mut ActiveSession,
+    live_offset: i64,
+    live_duration: i64,
+    live_state: &str,
+    now_str: &str,
+) {
+    session.view_offset_ms = live_offset;
+    if live_duration > 0 {
+        session.duration_ms = live_duration;
+    }
+    session.state = live_state.to_string();
+    session.updated_at = now_str.to_string();
+
+    let _ = sqlx::query(
+        "UPDATE active_sessions SET view_offset_ms = ?, duration_ms = ?, state = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(session.view_offset_ms)
+    .bind(session.duration_ms)
+    .bind(&session.state)
+    .bind(&session.updated_at)
+    .bind(&session.id)
+    .execute(&state.pool)
+    .await;
+}
+
 pub(crate) async fn refresh_plex_session_from_server(
     state: &AppState,
     session: &mut ActiveSession,
@@ -130,30 +202,104 @@ pub(crate) async fn refresh_plex_session_from_server(
         .and_then(|p| p.get("state"))
         .and_then(|s| s.as_str())
     {
-        Some("paused") => "paused",
-        Some("playing") | Some("buffering") => "playing",
-        _ => session.state.as_str(),
+        Some("paused") => "paused".to_string(),
+        Some("playing") | Some("buffering") => "playing".to_string(),
+        _ => session.state.clone(),
     };
 
-    session.view_offset_ms = live_offset;
-    if live_duration > 0 {
-        session.duration_ms = live_duration;
-    }
-    session.state = live_state.to_string();
-    session.updated_at = now_str.to_string();
-
-    let _ = sqlx::query(
-        "UPDATE active_sessions SET view_offset_ms = ?, duration_ms = ?, state = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(session.view_offset_ms)
-    .bind(session.duration_ms)
-    .bind(&session.state)
-    .bind(&session.updated_at)
-    .bind(&session.id)
-    .execute(&state.pool)
-    .await;
-
+    update_session_snapshot(state, session, live_offset, live_duration, &live_state, now_str).await;
     true
+}
+
+async fn refresh_jellyfin_emby_session_from_server(
+    state: &AppState,
+    session: &mut ActiveSession,
+    now_str: &str,
+    source: &str,
+) -> bool {
+    let (url_key, token_key) = if source == "emby" {
+        ("emby_url", "emby_api_key")
+    } else {
+        ("jellyfin_url", "jellyfin_api_key")
+    };
+    let Some(server_url) = crate::api::user_settings::get_user_setting(&state.pool, &session.user_id, url_key).await else {
+        return false;
+    };
+    let Some(api_key) = crate::api::user_settings::get_user_setting(&state.pool, &session.user_id, token_key).await else {
+        return false;
+    };
+    if server_url.trim().is_empty() || api_key.trim().is_empty() {
+        return false;
+    }
+    if crate::api::ssrf::validate_integration_url(&server_url).is_err() {
+        return false;
+    }
+
+    let base_url = server_url.trim().trim_end_matches('/');
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+    else {
+        return false;
+    };
+
+    let Ok(resp) = client
+        .get(format!("{}/Sessions", base_url))
+        .header("Accept", "application/json")
+        .header("X-Emby-Token", api_key.trim())
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+
+    let Ok(entries) = resp.json::<Vec<serde_json::Value>>().await else {
+        return false;
+    };
+    let Some(matched) = entries.iter().find(|e| entry_matches_jellyfin_session(e, session)) else {
+        return false;
+    };
+
+    let Some(pos_ticks) = json_value_to_pos_i64(
+        matched.get("PlayState").and_then(|ps| ps.get("PositionTicks")),
+    ) else {
+        return false;
+    };
+    let live_offset = pos_ticks / 10_000;
+    let live_duration = json_value_to_pos_i64(
+        matched.get("NowPlayingItem").and_then(|item| item.get("RunTimeTicks")),
+    )
+    .map(|t| t / 10_000)
+    .unwrap_or(session.duration_ms);
+    let live_state = match matched
+        .get("PlayState")
+        .and_then(|ps| ps.get("IsPaused"))
+        .and_then(|v| v.as_bool())
+    {
+        Some(true) => "paused".to_string(),
+        Some(false) => "playing".to_string(),
+        None => session.state.clone(),
+    };
+
+    update_session_snapshot(state, session, live_offset, live_duration, &live_state, now_str).await;
+    true
+}
+
+/// Refreshes an active session from its configured media server (Plex, Jellyfin, or Emby).
+pub(crate) async fn refresh_active_session_from_server(
+    state: &AppState,
+    session: &mut ActiveSession,
+    now_str: &str,
+) -> bool {
+    match session.source.as_deref() {
+        Some("jellyfin") => refresh_jellyfin_emby_session_from_server(state, session, now_str, "jellyfin").await,
+        Some("emby") => refresh_jellyfin_emby_session_from_server(state, session, now_str, "emby").await,
+        Some("plex") | None => refresh_plex_session_from_server(state, session, now_str).await,
+        _ => false,
+    }
 }
 
 pub(crate) fn interpolate_playing_offset(session: &mut ActiveSession, now: chrono::DateTime<Utc>) {
@@ -318,13 +464,12 @@ pub async fn get_now_playing(
     if let Some(ref mut sess) = session {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
-        let is_plex = sess.source.as_deref().map(|s| s == "plex").unwrap_or(true);
         let stale_for_poll = chrono::DateTime::parse_from_rfc3339(&sess.updated_at)
             .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() >= 8)
             .unwrap_or(true);
 
-        let refreshed = if is_plex && stale_for_poll {
-            refresh_plex_session_from_server(&state, sess, &now_str).await
+        let refreshed = if stale_for_poll {
+            refresh_active_session_from_server(&state, sess, &now_str).await
         } else {
             false
         };
@@ -389,6 +534,34 @@ mod tests {
         });
         assert!(!entry_matches_session(&other_user, &sess));
         assert!(entry_matches_session(&right_user, &sess));
+    }
+
+    #[test]
+    fn test_entry_matches_jellyfin_session_respects_source_user_and_show() {
+        let mut sess = sample_session("playing", 120_000, 1_500_000, "2026-12-11T21:25:01Z");
+        sess.source = Some("jellyfin".to_string());
+        sess.title = "Pilot".to_string();
+        sess.media_type = "episode".to_string();
+        sess.grandparent_title = Some("Example Show".to_string());
+
+        let other_user = serde_json::json!({
+            "UserName": "bob",
+            "UserId": "jf-2",
+            "NowPlayingItem": { "Name": "Pilot", "SeriesName": "Example Show" }
+        });
+        let wrong_show = serde_json::json!({
+            "UserName": "alice",
+            "UserId": "jf-1",
+            "NowPlayingItem": { "Name": "Pilot", "SeriesName": "Other Show" }
+        });
+        let right_session = serde_json::json!({
+            "UserName": "alice",
+            "UserId": "jf-1",
+            "NowPlayingItem": { "Name": "Pilot", "SeriesName": "Example Show" }
+        });
+        assert!(!entry_matches_jellyfin_session(&other_user, &sess));
+        assert!(!entry_matches_jellyfin_session(&wrong_show, &sess));
+        assert!(entry_matches_jellyfin_session(&right_session, &sess));
     }
 
     #[test]

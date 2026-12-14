@@ -77,12 +77,10 @@ pub fn start_active_session_progress_worker(state: AppState) -> tokio::task::Joi
                 let now = chrono::Utc::now();
                 let now_str = now.to_rfc3339();
                 for sess in &mut sessions {
-                    let is_plex = sess.source.as_deref().map(|s| s == "plex").unwrap_or(true);
-                    let refreshed = if is_plex {
-                        crate::api::now_playing::refresh_plex_session_from_server(&state, sess, &now_str).await
-                    } else {
-                        false
-                    };
+                    let refreshed = crate::api::now_playing::refresh_active_session_from_server(
+                        &state, sess, &now_str,
+                    )
+                    .await;
                     if !refreshed {
                         let prev_offset = sess.view_offset_ms;
                         crate::api::now_playing::interpolate_playing_offset(sess, now);
