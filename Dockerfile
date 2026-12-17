@@ -50,6 +50,14 @@ ENV BINGESYNC_VERSION=$APP_VERSION
 RUN cargo build --release
 
 # ==========================================
+# Stage 2b: Test, Coverage, and Audit Stage
+# ==========================================
+FROM backend-builder AS tester
+RUN rustup component add llvm-tools-preview && \
+    cargo install cargo-llvm-cov cargo-audit --locked
+COPY tests/ ./tests/
+
+# ==========================================
 # Stage 3: Minimal Runtime Image
 # ==========================================
 FROM debian:trixie-slim AS runtime
