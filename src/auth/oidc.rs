@@ -474,9 +474,10 @@ impl OidcClient {
         // 2. Attempt verification with client_secret if HMAC
         if verified_claims.is_none() {
             if let Some(ref secret) = self.client_secret {
-                let decoding_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes());
-                if let Ok(token_data) = jsonwebtoken::decode::<LogoutTokenClaims>(token, &decoding_key, &validation) {
-                    verified_claims = Some(token_data.claims);
+                if let Ok(decoding_key) = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()) {
+                    if let Ok(token_data) = jsonwebtoken::decode::<LogoutTokenClaims>(token, &decoding_key, &validation) {
+                        verified_claims = Some(token_data.claims);
+                    }
                 }
             }
         }

@@ -1670,7 +1670,7 @@ async fn test_oidc_backchannel_logout() {
     let logout_token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &valid_claims,
-        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -1724,7 +1724,7 @@ async fn test_oidc_backchannel_logout() {
     let nonce_token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &nonce_claims,
-        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -1747,7 +1747,7 @@ async fn test_oidc_backchannel_logout() {
     let no_event_token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &no_event_claims,
-        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()).unwrap(),
     )
     .unwrap();
 
@@ -1775,7 +1775,7 @@ async fn test_oidc_backchannel_logout() {
     let sid_token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &sid_claims,
-        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()),
+        &jsonwebtoken::EncodingKey::from_secret("idp-client-secret-999".as_bytes()).unwrap(),
     )
     .unwrap();
 

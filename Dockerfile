@@ -27,14 +27,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install latest SQLite 3.5.x (3.54.1) with full feature support
-RUN curl -sSL https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz | tar -xz \
-    && cd sqlite-autoconf-3540100 \
-    && CFLAGS="-DSQLITE_ENABLE_COLUMN_METADATA=1 -DSQLITE_ENABLE_UNLOCK_NOTIFY=1 -DSQLITE_ENABLE_FTS5=1 -DSQLITE_ENABLE_RTREE=1 -DSQLITE_ENABLE_DBSTAT_VTAB=1" ./configure --prefix=/usr --disable-static \
+RUN curl -sSL https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz | tar -xz -C /tmp
+WORKDIR /tmp/sqlite-autoconf-3540100
+RUN CFLAGS="-DSQLITE_ENABLE_COLUMN_METADATA=1 -DSQLITE_ENABLE_UNLOCK_NOTIFY=1 -DSQLITE_ENABLE_FTS5=1 -DSQLITE_ENABLE_RTREE=1 -DSQLITE_ENABLE_DBSTAT_VTAB=1" ./configure --prefix=/usr --disable-static \
     && make -j$(nproc) \
     && make install \
-    && ldconfig \
-    && cd .. \
-    && rm -rf sqlite-autoconf-3540100
+    && ldconfig
+WORKDIR /app
+RUN rm -rf /tmp/sqlite-autoconf-3540100
 
 # Copy web/dist from frontend builder
 COPY --from=frontend-builder /app/web/dist ./web/dist

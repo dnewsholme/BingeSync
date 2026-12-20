@@ -25,21 +25,15 @@ pub fn create_jwt(user_id: &str, email: &str, secret: &str) -> Result<String, js
         exp: now + 30 * 24 * 3600, // 30 days
     };
 
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
+    let encoding_key = EncodingKey::from_secret(secret.as_bytes())?;
+    encode(&Header::default(), &claims, &encoding_key)
 }
 
 pub fn verify_jwt(token: &str, secret: &str) -> Result<Claims, jsonwebtoken::errors::Error> {
     let mut validation = Validation::default();
     validation.validate_exp = true;
-    let token_data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )?;
+    let decoding_key = DecodingKey::from_secret(secret.as_bytes())?;
+    let token_data = decode::<Claims>(token, &decoding_key, &validation)?;
     Ok(token_data.claims)
 }
 
