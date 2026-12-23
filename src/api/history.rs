@@ -457,7 +457,9 @@ pub async fn create_scrobble(
     })?;
 
     if payload.user_rating.is_some() {
-        let _ = propagate_rating_for_item(&state.pool, &auth.user_id, &scrobble, payload.user_rating).await;
+        let _ =
+            propagate_rating_for_item(&state.pool, &auth.user_id, &scrobble, payload.user_rating)
+                .await;
     }
 
     if has_explicit_user_data {
@@ -704,7 +706,7 @@ pub async fn propagate_rating_for_item(
                 OR (? IS NOT NULL AND tmdb_id IS NOT NULL AND tmdb_id = ?)
                 OR (? IS NOT NULL AND imdb_id IS NOT NULL AND imdb_id = ?)
               )
-            "#
+            "#,
         )
         .bind(rating)
         .bind(user_id)
@@ -733,7 +735,7 @@ pub async fn propagate_rating_for_item(
                 OR TRIM(LOWER(title)) = TRIM(LOWER(?))
                 OR (? IS NOT NULL AND guid IS NOT NULL AND guid = ?)
               )
-            "#
+            "#,
         )
         .bind(rating)
         .bind(user_id)
@@ -853,7 +855,7 @@ pub async fn find_existing_rating_for_item(
               )
             ORDER BY watched_at DESC
             LIMIT 1
-            "#
+            "#,
         )
         .bind(user_id)
         .bind(t)
@@ -890,7 +892,7 @@ pub async fn rate_scrobble(
     }
 
     let current = sqlx::query_as::<_, Scrobble>(
-        "SELECT * FROM scrobbles WHERE id = ? AND user_id = ?"
+        "SELECT * FROM scrobbles WHERE id = ? AND user_id = ?",
     )
     .bind(&id)
     .bind(&auth.user_id)
@@ -899,7 +901,9 @@ pub async fn rate_scrobble(
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error fetching scrobble: {}", e) })),
+            Json(
+                serde_json::json!({ "error": format!("Database error fetching scrobble: {}", e) }),
+            ),
         )
     })?
     .ok_or_else(|| {
@@ -909,14 +913,19 @@ pub async fn rate_scrobble(
         )
     })?;
 
-    let rows_affected = propagate_rating_for_item(&state.pool, &auth.user_id, &current, payload.rating)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Database error updating rating: {}", e) })),
-            )
-        })?;
+    let rows_affected = propagate_rating_for_item(
+        &state.pool,
+        &auth.user_id,
+        &current,
+        payload.rating,
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Database error updating rating: {}", e) })),
+        )
+    })?;
 
     if let Some(rating_val) = payload.rating {
         crate::api::outbound_webhooks::dispatch_notification(
@@ -1109,7 +1118,7 @@ pub async fn propagate_user_data_for_item(
                 OR (? IS NOT NULL AND tmdb_id IS NOT NULL AND tmdb_id = ?)
                 OR (? IS NOT NULL AND imdb_id IS NOT NULL AND imdb_id = ?)
               )
-            "#
+            "#,
         )
         .bind(tags)
         .bind(notes)
@@ -1139,7 +1148,7 @@ pub async fn propagate_user_data_for_item(
                 OR TRIM(LOWER(title)) = TRIM(LOWER(?))
                 OR (? IS NOT NULL AND guid IS NOT NULL AND guid = ?)
               )
-            "#
+            "#,
         )
         .bind(tags)
         .bind(notes)
@@ -1260,7 +1269,7 @@ pub async fn find_existing_user_data_for_item(
               )
             ORDER BY watched_at DESC
             LIMIT 1
-            "#
+            "#,
         )
         .bind(user_id)
         .bind(t)
@@ -1312,7 +1321,7 @@ pub async fn update_scrobble_user_data(
         .map(|s| s.to_string());
 
     let current = sqlx::query_as::<_, Scrobble>(
-        "SELECT * FROM scrobbles WHERE id = ? AND user_id = ?"
+        "SELECT * FROM scrobbles WHERE id = ? AND user_id = ?",
     )
     .bind(&id)
     .bind(&auth.user_id)
@@ -1321,7 +1330,9 @@ pub async fn update_scrobble_user_data(
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error fetching scrobble: {}", e) })),
+            Json(
+                serde_json::json!({ "error": format!("Database error fetching scrobble: {}", e) }),
+            ),
         )
     })?
     .ok_or_else(|| {
@@ -1342,7 +1353,9 @@ pub async fn update_scrobble_user_data(
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error updating user data: {}", e) })),
+            Json(
+                serde_json::json!({ "error": format!("Database error updating user data: {}", e) }),
+            ),
         )
     })?;
 
@@ -2246,7 +2259,10 @@ pub async fn refresh_scrobble_metadata(
                         .or_else(|| sid.strip_prefix("movie-"))
                         .unwrap_or(sid);
 
-                    if let Ok(episodes) = provider.get_series_episodes(clean_sid, scrobble.season_number).await {
+                    if let Ok(episodes) = provider
+                        .get_series_episodes(clean_sid, scrobble.season_number)
+                        .await
+                    {
                         for ep in &episodes {
                             if let (Some(s), Some(e)) = (ep.season_number, ep.number) {
                                 let ep_id_str = ep.id.to_string();
@@ -2286,7 +2302,9 @@ pub async fn refresh_scrobble_metadata(
                                 .execute(&state.pool)
                                 .await;
 
-                                if scrobble.season_number == Some(s) && scrobble.episode_number == Some(e) {
+                                if scrobble.season_number == Some(s)
+                                    && scrobble.episode_number == Some(e)
+                                {
                                     let _ = sqlx::query(
                                         r#"
                                         UPDATE scrobbles
@@ -2743,7 +2761,10 @@ pub async fn fix_match_handler(
             let base_url = state.get_effective_tvdb_base_url().await;
             let client = crate::api::tvdb::TvdbClient::new(base_url, key, pin);
             if is_episode {
-                if let Ok(episodes) = client.get_series_episodes(&clean_id, scrobble.season_number).await {
+                if let Ok(episodes) = client
+                    .get_series_episodes(&clean_id, scrobble.season_number)
+                    .await
+                {
                     let show_name = scrobble
                         .grandparent_title
                         .as_deref()
@@ -2768,12 +2789,15 @@ pub async fn fix_match_handler(
                             .execute(&state.pool)
                             .await;
 
-                            if scrobble.season_number == Some(s) && scrobble.episode_number == Some(e) {
-                                let _ = sqlx::query("UPDATE scrobbles SET tvdb_id = ? WHERE id = ?")
-                                    .bind(&ep_id_str)
-                                    .bind(&scrobble.id)
-                                    .execute(&state.pool)
-                                    .await;
+                            if scrobble.season_number == Some(s)
+                                && scrobble.episode_number == Some(e)
+                            {
+                                let _ =
+                                    sqlx::query("UPDATE scrobbles SET tvdb_id = ? WHERE id = ?")
+                                        .bind(&ep_id_str)
+                                        .bind(&scrobble.id)
+                                        .execute(&state.pool)
+                                        .await;
                             }
                         }
                     }
@@ -2814,7 +2838,10 @@ pub async fn fix_match_handler(
                     director = COALESCE(NULLIF(?, ''), NULLIF(director, '')),
                     cinematographer = COALESCE(NULLIF(?, ''), NULLIF(cinematographer, '')),
                     overview = COALESCE(NULLIF(?, ''), NULLIF(overview, '')),
-                    thumb_url = COALESCE(NULLIF(?, ''), thumb_url),
+                    thumb_url = CASE
+                        WHEN thumb_url LIKE '/api/v1/images/%' THEN thumb_url
+                        ELSE COALESCE(NULLIF(?, ''), thumb_url)
+                    END,
                     tvdb_id = COALESCE(NULLIF(?, ''), tvdb_id),
                     tmdb_id = COALESCE(NULLIF(?, ''), tmdb_id),
                     imdb_id = COALESCE(NULLIF(?, ''), imdb_id),
@@ -2857,7 +2884,10 @@ pub async fn fix_match_handler(
                     director = COALESCE(NULLIF(?, ''), NULLIF(director, '')),
                     cinematographer = COALESCE(NULLIF(?, ''), NULLIF(cinematographer, '')),
                     overview = COALESCE(NULLIF(?, ''), NULLIF(overview, '')),
-                    thumb_url = COALESCE(NULLIF(?, ''), thumb_url),
+                    thumb_url = CASE
+                        WHEN thumb_url LIKE '/api/v1/images/%' THEN thumb_url
+                        ELSE COALESCE(NULLIF(?, ''), thumb_url)
+                    END,
                     tvdb_id = COALESCE(NULLIF(?, ''), tvdb_id),
                     tmdb_id = COALESCE(NULLIF(?, ''), tmdb_id),
                     imdb_id = COALESCE(NULLIF(?, ''), imdb_id),

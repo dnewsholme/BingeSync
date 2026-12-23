@@ -25,9 +25,12 @@ pub async fn get_image_handler(
         return Err((StatusCode::NOT_FOUND, "Image not found"));
     }
 
-    let bytes = tokio::fs::read(&file_path)
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read image file"))?;
+    let bytes = tokio::fs::read(&file_path).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read image file",
+        )
+    })?;
 
     let mime = mime_guess::from_path(&file_path)
         .first_or_octet_stream()
@@ -61,9 +64,23 @@ pub fn start_image_cache_worker(state: AppState) -> tokio::task::JoinHandle<()> 
         crate::api::wait_for_startup_delay(Duration::from_secs(30), &state.image_notify).await;
 
         loop {
-            state.task_tracker.set_image_running(Some(&state.pool), "Scanning for scrobbles without thumbnails...").await;
-            let processed = process_missing_images_batch(&state, &client, &mut failed_lookups).await;
-            state.task_tracker.set_image_idle(Some(&state.pool), processed, &format!("Processed {} poster(s)", processed)).await;
+            state
+                .task_tracker
+                .set_image_running(
+                    Some(&state.pool),
+                    "Scanning for scrobbles without thumbnails...",
+                )
+                .await;
+            let processed =
+                process_missing_images_batch(&state, &client, &mut failed_lookups).await;
+            state
+                .task_tracker
+                .set_image_idle(
+                    Some(&state.pool),
+                    processed,
+                    &format!("Processed {} poster(s)", processed),
+                )
+                .await;
 
             if processed > 0 {
                 // If we processed items in the batch, immediately continue after a brief pause
@@ -72,7 +89,8 @@ pub fn start_image_cache_worker(state: AppState) -> tokio::task::JoinHandle<()> 
             }
 
             let interval_hours = state.get_task_interval_hours("image_cache").await;
-            let next_run = (chrono::Utc::now() + chrono::Duration::hours(interval_hours as i64)).to_rfc3339();
+            let next_run =
+                (chrono::Utc::now() + chrono::Duration::hours(interval_hours as i64)).to_rfc3339();
             state.task_tracker.set_image_next_run(Some(next_run)).await;
 
             // If nothing was processed (either queue is empty or all failed), wait for notification or configurable periodic timer
@@ -108,6 +126,7 @@ struct MissingImageItem {
     pub grandparent_title: Option<String>,
     pub year: Option<i32>,
     pub guid: Option<String>,
+    pub thumb_url: Option<String>,
 }
 
 async fn process_missing_images_batch(
@@ -117,9 +136,14 @@ async fn process_missing_images_batch(
 ) -> usize {
     let rows = match sqlx::query_as::<_, MissingImageItem>(
         r#"
-        SELECT media_type, title, grandparent_title, year, guid
+        SELECT media_type, title, grandparent_title, year, guid, thumb_url
         FROM scrobbles
-        WHERE thumb_url IS NULL OR thumb_url = '' OR thumb_url LIKE '/library/%' OR thumb_url LIKE '/photo/%'
+        WHERE thumb_url IS NULL
+           OR thumb_url = ''
+           OR thumb_url LIKE '/library/%'
+           OR thumb_url LIKE '/photo/%'
+           OR thumb_url LIKE 'http://%'
+           OR thumb_url LIKE 'https://%'
         ORDER BY watched_at DESC
         LIMIT 25
         "#,
@@ -167,7 +191,11 @@ async fn process_missing_images_batch(
         hasher.update(cache_key.as_bytes());
         let hash_hex = format!("{:x}", hasher.finalize());
         let short_hash = &hash_hex[..16];
-        let filename = format!("{}_{}.jpg", if is_episode { "show" } else { "movie" }, short_hash);
+        let filename = format!(
+            "{}_{}.jpg",
+            if is_episode { "show" } else { "movie" },
+            short_hash
+        );
         let dest_path = FilePath::new(&state.config.image_cache_dir).join(&filename);
         let served_url = format!("/api/v1/images/{}", filename);
 
@@ -190,6 +218,41 @@ async fn process_missing_images_batch(
                 None
             }
         });
+
+        // If the scrobble already has an external http(s) poster URL (e.g. from TVDB/TMDB),
+        // cache it directly to disk first before falling back to provider search.
+        let external_thumb = item
+            .thumb_url
+            .as_deref()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        let mut cached_from_existing = false;
+        if let Some(ext_url) = external_thumb {
+            match download_and_save_image(client, ext_url, &dest_path).await {
+                Ok(_) => {
+                    update_scrobbles_thumb(state, is_episode, display_name, &served_url).await;
+                    processed_count += 1;
+                    cached_from_existing = true;
+                    tracing::info!(
+                        media = %display_name,
+                        file = %filename,
+                        source = %ext_url,
+                        "Cached external poster URL to disk"
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        media = %display_name,
+                        source = %ext_url,
+                        error = %e,
+                        "Failed to cache existing external poster URL; falling back to provider search"
+                    );
+                }
+            }
+        }
+        if cached_from_existing {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        }
 
         // Search for poster image URL from public media APIs
         let poster_url_opt = if is_episode {
@@ -241,7 +304,14 @@ async fn update_scrobbles_thumb(
             UPDATE scrobbles
             SET thumb_url = ?
             WHERE (grandparent_title = ? OR (media_type = 'episode' AND title = ?))
-              AND (thumb_url IS NULL OR thumb_url = '' OR thumb_url LIKE '/library/%' OR thumb_url LIKE '/photo/%')
+              AND (
+                  thumb_url IS NULL
+                  OR thumb_url = ''
+                  OR thumb_url LIKE '/library/%'
+                  OR thumb_url LIKE '/photo/%'
+                  OR thumb_url LIKE 'http://%'
+                  OR thumb_url LIKE 'https://%'
+              )
             "#,
         )
         .bind(served_url)
@@ -255,7 +325,14 @@ async fn update_scrobbles_thumb(
             UPDATE scrobbles
             SET thumb_url = ?
             WHERE media_type = 'movie' AND title = ?
-              AND (thumb_url IS NULL OR thumb_url = '' OR thumb_url LIKE '/library/%' OR thumb_url LIKE '/photo/%')
+              AND (
+                  thumb_url IS NULL
+                  OR thumb_url = ''
+                  OR thumb_url LIKE '/library/%'
+                  OR thumb_url LIKE '/photo/%'
+                  OR thumb_url LIKE 'http://%'
+                  OR thumb_url LIKE 'https://%'
+              )
             "#,
         )
         .bind(served_url)
@@ -270,7 +347,12 @@ async fn fetch_show_poster(client: &Client, title: &str, imdb_id: Option<&str>) 
     if let Some(imdb) = imdb_id {
         if imdb.starts_with("tt") {
             let url = format!("https://api.tvmaze.com/lookup/shows?imdb={}", imdb);
-            if let Ok(resp) = client.get(&url).header("User-Agent", "BingeSync/1.0").send().await {
+            if let Ok(resp) = client
+                .get(&url)
+                .header("User-Agent", "BingeSync/1.0")
+                .send()
+                .await
+            {
                 if resp.status().is_success() {
                     if let Ok(data) = resp.json::<serde_json::Value>().await {
                         if let Some(img) = data
@@ -371,7 +453,10 @@ async fn search_wikipedia_image(client: &Client, search_term: &str) -> Option<St
             ("pithumbsize", "400"),
             ("pilicense", "any"),
         ])
-        .header("User-Agent", "BingeSync/1.0 (https://github.com/dnewsholme/BingeSync)")
+        .header(
+            "User-Agent",
+            "BingeSync/1.0 (https://github.com/dnewsholme/BingeSync)",
+        )
         .send()
         .await
         .ok()?;
@@ -403,7 +488,10 @@ async fn download_and_save_image(
 ) -> Result<(), String> {
     let resp = client
         .get(url)
-        .header("User-Agent", "BingeSync/1.0 (https://github.com/dnewsholme/BingeSync)")
+        .header(
+            "User-Agent",
+            "BingeSync/1.0 (https://github.com/dnewsholme/BingeSync)",
+        )
         .send()
         .await
         .map_err(|e| format!("HTTP request failed: {}", e))?;
