@@ -10,6 +10,9 @@ on:
       - 'wiki'
       - 'docs/**'
       - 'docs'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.agents/**'
   # Allow manual triggering of the workflow
   workflow_dispatch:
   
@@ -78,9 +81,6 @@ jobs:
           VERSION="${{ steps.gitversion.outputs.majorMinorPatch || steps.gitversion.outputs.semVer || format('0.1.{0}', github.run_number) }}"
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "tag=v${VERSION}" >> $GITHUB_OUTPUT
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

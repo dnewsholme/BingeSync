@@ -10,6 +10,9 @@ on:
       - 'wiki'
       - 'docs/**'
       - 'docs'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.agents/**'
   pull_request:
     branches:
       - main
@@ -19,6 +22,9 @@ on:
       - 'wiki'
       - 'docs/**'
       - 'docs'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.agents/**'
   # Allow manual triggering of the workflow
   workflow_dispatch:
 
@@ -26,14 +32,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  test:
+  build:
     timeout-minutes: 15
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shardIndex: [1, 2, 3, 4]
-        shardTotal: [4]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,7 +52,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: web/package-lock.json
 
-      - name: Install dependencies
+      - name: Install frontend dependencies
         working-directory: web
         run: npm ci
 
@@ -61,6 +62,47 @@ jobs:
 
       - name: Build Rust Server
         run: cargo build
+
+      - name: Upload built server and frontend
+        uses: actions/upload-artifact@v4
+        with:
+          name: built-app
+          path: |
+            target/debug/bingesync
+            web/dist/
+          retention-days: 1
+
+  test:
+    needs: build
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shardIndex: [1, 2, 3, 4]
+        shardTotal: [4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Download built server and frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: built-app
+
+      - name: Make server binary executable
+        run: chmod +x target/debug/bingesync
+
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
 
       - name: Install Playwright Browsers
         working-directory: web

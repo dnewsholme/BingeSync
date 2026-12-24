@@ -28,10 +28,14 @@ jobs:
 
       - name: Run tests & generate code coverage in tester container
         run: |
-          docker build --target tester -t bingesync-tester:test -f Dockerfile .
+          DOCKER_BUILDKIT=1 docker build --target tester -t bingesync-tester:test -f Dockerfile .
           trap 'docker rm -f bingesync-test-run >/dev/null 2>&1 || true' EXIT
           docker rm -f bingesync-test-run >/dev/null 2>&1 || true
-          docker create --name bingesync-test-run bingesync-tester:test \
+          docker create --name bingesync-test-run \
+            -v bingesync-cargo-registry:/usr/local/cargo/registry \
+            -v bingesync-cargo-git:/usr/local/cargo/git \
+            -v bingesync-tester-target:/app/target \
+            bingesync-tester:test \
             sh -c 'mkdir -p /app/coverage && cargo llvm-cov --lcov --output-path /app/coverage/lcov.info && cargo llvm-cov report --html --output-dir /app/coverage/html && cargo llvm-cov report --summary-only > /app/coverage/summary.txt && cat /app/coverage/summary.txt'
           TEST_EXIT=0
           docker start -a bingesync-test-run || TEST_EXIT=$?
@@ -80,7 +84,6 @@ jobs:
 
   security:
     name: Security & SAST Scans
-    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -124,7 +127,7 @@ jobs:
       - name: Run cargo-audit vulnerability scan
         run: |
           mkdir -p security-reports
-          docker build --target tester -t bingesync-tester:test -f Dockerfile .
+          DOCKER_BUILDKIT=1 docker build --target tester -t bingesync-tester:test -f Dockerfile .
           trap 'docker rm -f cargo-audit-scan >/dev/null 2>&1 || true' EXIT
           docker rm -f cargo-audit-scan >/dev/null 2>&1 || true
           docker create --name cargo-audit-scan bingesync-tester:test \
@@ -243,7 +246,7 @@ jobs:
           BUILD_TAGS="-t ${IMAGE_BASE}:${DOCKER_SEMVER} -t ${IMAGE_BASE}:latest -t ${IMAGE_BASE}:${SHA_TAG}"
 
           echo "Building version ${SEMVER} with tags: ${BUILD_TAGS}"
-          docker build \
+          DOCKER_BUILDKIT=1 docker build \
             --build-arg "APP_VERSION=${SEMVER}" \
             -f Dockerfile \
             ${BUILD_TAGS} .
