@@ -84,6 +84,7 @@ jobs:
 
   security:
     name: Security & SAST Scans
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
