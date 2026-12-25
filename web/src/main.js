@@ -6728,7 +6728,13 @@ function renderCleanupItems() {
     let extraBadge = '';
     if (!isMovie) {
       const epCount = item.episode_file_count != null ? item.episode_file_count : 0;
-      extraBadge = `<span class="badge-pill" style="background: rgba(255,255,255,0.06); color: var(--text-muted);">${epCount} Episode File${epCount === 1 ? '' : 's'}</span>`;
+      const watchedSeasons = (item.seasons || []).filter(s => s.season_number > 0 && s.watched && s.episode_file_count > 0);
+      const seasonLabel = watchedSeasons.length > 0
+        ? (watchedSeasons.length <= 3
+          ? watchedSeasons.map(s => `S${s.season_number}`).join(', ')
+          : `${watchedSeasons.length} Seasons Watched`)
+        : '';
+      extraBadge = `${seasonLabel ? `<span class="badge-pill" style="background: rgba(52,211,153,0.15); color: #34d399;">${escapeHtml(seasonLabel)}</span>` : ''}<span class="badge-pill" style="background: rgba(255,255,255,0.06); color: var(--text-muted);">${epCount} Episode File${epCount === 1 ? '' : 's'}</span>`;
     }
 
     return `
@@ -6863,24 +6869,28 @@ function openCleanupModal(item) {
 
     let seasonsHtml = '';
     if (item.seasons && item.seasons.length > 0) {
-      const activeSeasons = item.seasons.filter(s => s.season_number > 0 && (s.episode_file_count > 0 || s.watched));
+      const activeSeasons = item.seasons.filter(s => s.season_number > 0 && s.watched && s.episode_file_count > 0);
       if (activeSeasons.length > 0) {
         seasonsHtml = `
           <div style="margin-top: 10px; border-top: 1px solid var(--border-color); padding-top: 10px;">
-            <div style="font-size: 0.82rem; font-weight: 600; color: var(--text-muted); margin-bottom: 6px;">Delete Individual Seasons & Unmonitor:</div>
+            <div style="font-size: 0.82rem; font-weight: 600; color: var(--text-muted); margin-bottom: 6px;">Delete Fully Watched Seasons & Unmonitor:</div>
             <div style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;">
-              ${activeSeasons.map(s => `
+              ${activeSeasons.map(s => {
+                const watchedInfo = (s.total_episode_count > 0) ? `${s.watched_episode_count || 0}/${s.total_episode_count} watched • ` : '';
+                const sizeInfo = (s.size_on_disk > 0) ? ` • ${formatBytesClient(s.size_on_disk)}` : '';
+                return `
                 <div class="season-cleanup-row">
                   <div>
                     <strong>Season ${s.season_number}</strong>
-                    <span style="font-size: 0.78rem; color: var(--text-dim); margin-left: 6px;">(${s.episode_file_count} file${s.episode_file_count === 1 ? '' : 's'})</span>
-                    ${s.watched ? '<span class="badge-pill" style="font-size:0.68rem;background:rgba(52,211,153,0.15);color:#34d399;margin-left:4px;">Watched</span>' : ''}
+                    <span style="font-size: 0.78rem; color: var(--text-dim); margin-left: 6px;">(${watchedInfo}${s.episode_file_count} file${s.episode_file_count === 1 ? '' : 's'}${sizeInfo})</span>
+                    <span class="badge-pill" style="font-size:0.68rem;background:rgba(52,211,153,0.15);color:#34d399;margin-left:4px;">Watched</span>
                   </div>
                   <button type="button" class="btn btn-outline btn-sm btn-delete-season" data-season="${s.season_number}" style="padding: 2px 8px; font-size: 0.75rem; color: #fb923c; border-color: rgba(251,146,60,0.4);">
                     Delete Season Files
                   </button>
                 </div>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
           </div>
         `;

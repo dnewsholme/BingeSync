@@ -5447,12 +5447,31 @@ async fn test_library_cleanup_endpoint() {
                         {
                             "seasonNumber": 1,
                             "monitored": true,
-                            "statistics": { "episodeFileCount": 7 }
+                            "statistics": { "episodeFileCount": 7, "episodeCount": 7, "totalEpisodeCount": 7 }
                         },
                         {
                             "seasonNumber": 2,
                             "monitored": true,
-                            "statistics": { "episodeFileCount": 13 }
+                            "statistics": { "episodeFileCount": 13, "episodeCount": 13, "totalEpisodeCount": 13 }
+                        }
+                    ]
+                },
+                {
+                    "id": 203,
+                    "title": "Partially Watched Show",
+                    "year": 2024,
+                    "monitored": true,
+                    "statistics": {
+                        "sizeOnDisk": 5368709120i64,
+                        "episodeFileCount": 10,
+                        "totalEpisodeCount": 10
+                    },
+                    "images": [],
+                    "seasons": [
+                        {
+                            "seasonNumber": 1,
+                            "monitored": true,
+                            "statistics": { "episodeFileCount": 10, "episodeCount": 10, "totalEpisodeCount": 10 }
                         }
                     ]
                 },
@@ -5537,7 +5556,10 @@ async fn test_library_cleanup_endpoint() {
     .await
     .unwrap();
 
-    // 5. Insert scrobbles for User A (watched Inception and Breaking Bad S01)
+    // 5. Insert scrobbles for User A:
+    //    - Inception (movie)
+    //    - Breaking Bad Season 1: ALL 7 completed episodes (Season 2 only 1 completed + 1 in_progress)
+    //    - Partially Watched Show Season 1: only ep 1 watched (rewatched 10 times -> must NOT count as full season!)
     sqlx::query(
         "INSERT INTO scrobbles (id, user_id, title, media_type, year, watched_at) VALUES ('m_inc', ?, 'Inception', 'movie', 2010, datetime('now', '-3 days'))"
     )
@@ -5546,13 +5568,43 @@ async fn test_library_cleanup_endpoint() {
     .await
     .unwrap();
 
+    for ep in 1..=7 {
+        sqlx::query(
+            "INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, watch_status, watched_at) VALUES (?, ?, ?, 'episode', 'Breaking Bad', 1, ?, 'completed', datetime('now', '-1 day'))"
+        )
+        .bind(format!("ep_bb_s1e{}", ep))
+        .bind(user_a_id)
+        .bind(format!("S1 Ep {}", ep))
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     sqlx::query(
-        "INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, watched_at) VALUES ('ep_bb1', ?, 'Pilot', 'episode', 'Breaking Bad', 1, 1, datetime('now', '-1 day'))"
+        "INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, watch_status, watched_at) VALUES ('ep_bb_s2e1', ?, 'S2 Ep 1', 'episode', 'Breaking Bad', 2, 1, 'completed', datetime('now', '-1 day'))"
     )
     .bind(user_a_id)
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, watch_status, progress_percent, watched_at) VALUES ('ep_bb_s2e2', ?, 'S2 Ep 2', 'episode', 'Breaking Bad', 2, 2, 'in_progress', 30, datetime('now', '-1 day'))"
+    )
+    .bind(user_a_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for rewatch in 1..=10 {
+        sqlx::query(
+            "INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, watch_status, watched_at) VALUES (?, ?, 'Pilot', 'episode', 'Partially Watched Show', 1, 1, 'completed', datetime('now', '-2 days'))"
+        )
+        .bind(format!("ep_pw_rw{}", rewatch))
+        .bind(user_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
 
     // 6. User B calls cleanup endpoint -> services not configured for User B
     let req_b = Request::builder()
@@ -5596,19 +5648,21 @@ async fn test_library_cleanup_endpoint() {
     assert_eq!(items.len(), 2);
 
     // Most recently watched first (Breaking Bad was -1 day, Inception was -3 days)
+    // Partially Watched Show (only 1 distinct ep watched 10x) is excluded
     let first = &items[0];
     assert_eq!(first["service"], "sonarr");
     assert_eq!(first["title"], "Breaking Bad");
     assert_eq!(first["media_type"], "series");
     assert_eq!(first["service_id"], 201);
     assert_eq!(first["size_formatted"], "20.0 GB");
-    assert_eq!(first["episode_file_count"], 62);
+    assert_eq!(first["episode_file_count"], 7);
     let seasons = first["seasons"].as_array().unwrap();
-    assert_eq!(seasons.len(), 2);
-    let s1 = seasons.iter().find(|s| s["season_number"] == 1).unwrap();
+    assert_eq!(seasons.len(), 1);
+    let s1 = &seasons[0];
+    assert_eq!(s1["season_number"], 1);
     assert_eq!(s1["watched"], true);
-    let s2 = seasons.iter().find(|s| s["season_number"] == 2).unwrap();
-    assert_eq!(s2["watched"], false);
+    assert_eq!(s1["watched_episode_count"], 7);
+    assert_eq!(s1["total_episode_count"], 7);
 
     let second = &items[1];
     assert_eq!(second["service"], "radarr");
@@ -5696,21 +5750,33 @@ async fn test_library_cleanup_poster_resolution_prefers_local_cache() {
                             "remoteUrl": "https://artworks.thetvdb.com/banners/posters/401.jpg"
                         }
                     ],
-                    "seasons": []
+                    "seasons": [
+                        {
+                            "seasonNumber": 1,
+                            "monitored": true,
+                            "statistics": { "episodeFileCount": 2, "episodeCount": 2, "totalEpisodeCount": 2 }
+                        }
+                    ]
                 },
                 {
                     "id": 402,
                     "title": "Relative Only Show",
                     "year": 2023,
                     "monitored": true,
-                    "statistics": { "sizeOnDisk": 2000i64, "episodeFileCount": 2, "totalEpisodeCount": 2 },
+                    "statistics": { "sizeOnDisk": 2000i64, "episodeFileCount": 1, "totalEpisodeCount": 1 },
                     "images": [
                         {
                             "coverType": "poster",
                             "url": "/sonarr/MediaCover/402/poster.jpg"
                         }
                     ],
-                    "seasons": []
+                    "seasons": [
+                        {
+                            "seasonNumber": 1,
+                            "monitored": true,
+                            "statistics": { "episodeFileCount": 1, "episodeCount": 1, "totalEpisodeCount": 1 }
+                        }
+                    ]
                 }
             ]))
         }),

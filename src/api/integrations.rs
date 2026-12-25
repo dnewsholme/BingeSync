@@ -14,6 +14,12 @@ pub struct CleanupSeasonInfo {
     pub monitored: bool,
     pub episode_file_count: i64,
     pub watched: bool,
+    #[serde(default)]
+    pub watched_episode_count: i64,
+    #[serde(default)]
+    pub total_episode_count: i64,
+    #[serde(default)]
+    pub size_on_disk: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1101,15 +1107,17 @@ pub async fn fetch_cleanup_items_internal(
                 struct WatchedEpisodeRow {
                     show_title: String,
                     season_number: Option<i32>,
+                    episode_number: Option<i32>,
                     last_watched: String,
                     thumb_url: Option<String>,
                 }
 
                 let watched_episodes = sqlx::query_as::<_, WatchedEpisodeRow>(
                     r#"
-                    SELECT COALESCE(grandparent_title, title) as show_title, season_number, watched_at as last_watched, thumb_url
+                    SELECT COALESCE(grandparent_title, title) as show_title, season_number, episode_number, watched_at as last_watched, thumb_url
                     FROM scrobbles
                     WHERE user_id = ? AND media_type = 'episode'
+                      AND (watch_status = 'completed' OR (watch_status != 'in_progress' AND (progress_percent IS NULL OR progress_percent >= 80)))
                     ORDER BY watched_at DESC
                     "#
                 )
@@ -1119,11 +1127,24 @@ pub async fn fetch_cleanup_items_internal(
                 .unwrap_or_default();
 
                 if !watched_episodes.is_empty() {
-                    let mut show_map: std::collections::HashMap<String, (String, Option<String>, i64, std::collections::HashSet<i32>)> = std::collections::HashMap::new();
+                    let mut show_map: std::collections::HashMap<
+                        String,
+                        (
+                            String,
+                            Option<String>,
+                            i64,
+                            std::collections::HashMap<i32, std::collections::HashSet<i32>>,
+                        ),
+                    > = std::collections::HashMap::new();
                     for ep in watched_episodes {
                         let norm = normalize_for_match(&ep.show_title);
                         let entry = show_map.entry(norm).or_insert_with(|| {
-                            (ep.last_watched.clone(), ep.thumb_url.clone(), 0, std::collections::HashSet::new())
+                            (
+                                ep.last_watched.clone(),
+                                ep.thumb_url.clone(),
+                                0,
+                                std::collections::HashMap::new(),
+                            )
                         });
                         if let Some(ref ep_thumb) = ep.thumb_url {
                             let cur_is_cached = entry
@@ -1137,8 +1158,10 @@ pub async fn fetch_cleanup_items_internal(
                             }
                         }
                         entry.2 += 1;
-                        if let Some(sn) = ep.season_number {
-                            entry.3.insert(sn);
+                        if let (Some(sn), Some(en)) = (ep.season_number, ep.episode_number) {
+                            if sn > 0 && en > 0 {
+                                entry.3.entry(sn).or_default().insert(en);
+                            }
                         }
                     }
 
@@ -1170,34 +1193,83 @@ pub async fn fetch_cleanup_items_internal(
 
                                     let stats = ss.get("statistics");
                                     let size_on_disk = stats.and_then(|st| st.get("sizeOnDisk")).and_then(|v| v.as_i64()).unwrap_or(0);
-                                    let ep_file_count = stats.and_then(|st| st.get("episodeFileCount")).and_then(|v| v.as_i64()).unwrap_or(0);
                                     let total_ep_count = stats.and_then(|st| st.get("totalEpisodeCount")).and_then(|v| v.as_i64()).unwrap_or(0);
 
                                     let norm_ss = normalize_for_match(ss_title);
-                                    if let Some((last_watched, thumb_url, watched_count, watched_seasons)) = show_map.get(&norm_ss) {
-                                        let poster_url = resolve_cleanup_poster_url(
-                                            thumb_url.as_deref(),
-                                            ss.get("images"),
-                                        );
-
+                                    if let Some((last_watched, thumb_url, watched_count, watched_by_season)) = show_map.get(&norm_ss) {
                                         let mut seasons_info = Vec::new();
                                         if let Some(seasons_arr) = ss.get("seasons").and_then(|s| s.as_array()) {
                                             for s in seasons_arr {
                                                 let season_num = s.get("seasonNumber").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                                if season_num <= 0 {
+                                                    continue;
+                                                }
                                                 let s_monitored = s.get("monitored").and_then(|v| v.as_bool()).unwrap_or(true);
-                                                let s_file_count = s.get("statistics")
+                                                let s_stats = s.get("statistics");
+                                                let s_file_count = s_stats
                                                     .and_then(|st| st.get("episodeFileCount"))
                                                     .and_then(|v| v.as_i64())
                                                     .unwrap_or(0);
+                                                let s_episode_count = s_stats
+                                                    .and_then(|st| st.get("episodeCount"))
+                                                    .and_then(|v| v.as_i64())
+                                                    .unwrap_or(0);
+                                                let s_total_ep_count = s_stats
+                                                    .and_then(|st| st.get("totalEpisodeCount"))
+                                                    .and_then(|v| v.as_i64())
+                                                    .unwrap_or(0);
+                                                let s_size_on_disk = s_stats
+                                                    .and_then(|st| st.get("sizeOnDisk"))
+                                                    .and_then(|v| v.as_i64())
+                                                    .unwrap_or(0);
 
-                                                seasons_info.push(CleanupSeasonInfo {
-                                                    season_number: season_num,
-                                                    monitored: s_monitored,
-                                                    episode_file_count: s_file_count,
-                                                    watched: watched_seasons.contains(&season_num),
-                                                });
+                                                let expected_episodes = s_total_ep_count
+                                                    .max(s_episode_count)
+                                                    .max(s_file_count);
+                                                let watched_in_season = watched_by_season
+                                                    .get(&season_num)
+                                                    .map(|set| set.len() as i64)
+                                                    .unwrap_or(0);
+
+                                                if s_file_count > 0
+                                                    && expected_episodes > 0
+                                                    && watched_in_season >= expected_episodes
+                                                {
+                                                    seasons_info.push(CleanupSeasonInfo {
+                                                        season_number: season_num,
+                                                        monitored: s_monitored,
+                                                        episode_file_count: s_file_count,
+                                                        watched: true,
+                                                        watched_episode_count: watched_in_season,
+                                                        total_episode_count: expected_episodes,
+                                                        size_on_disk: s_size_on_disk,
+                                                    });
+                                                }
                                             }
                                         }
+
+                                        if seasons_info.is_empty() {
+                                            continue;
+                                        }
+
+                                        let cleanable_size: i64 = seasons_info
+                                            .iter()
+                                            .map(|s| s.size_on_disk)
+                                            .sum::<i64>();
+                                        let effective_size = if cleanable_size > 0 {
+                                            cleanable_size
+                                        } else {
+                                            size_on_disk
+                                        };
+                                        let cleanable_ep_files: i64 = seasons_info
+                                            .iter()
+                                            .map(|s| s.episode_file_count)
+                                            .sum();
+
+                                        let poster_url = resolve_cleanup_poster_url(
+                                            thumb_url.as_deref(),
+                                            ss.get("images"),
+                                        );
 
                                         items.push(CleanupItem {
                                             id: format!("sonarr:{}", ss_id),
@@ -1206,14 +1278,14 @@ pub async fn fetch_cleanup_items_internal(
                                             service_id: ss_id,
                                             title: ss_title.to_string(),
                                             year: ss_year.map(|y| y as i32),
-                                            size_on_disk,
-                                            size_formatted: format_bytes(size_on_disk),
-                                            has_file: ep_file_count > 0 || size_on_disk > 0,
+                                            size_on_disk: effective_size,
+                                            size_formatted: format_bytes(effective_size),
+                                            has_file: cleanable_ep_files > 0 || effective_size > 0,
                                             monitored,
                                             poster_url,
                                             last_watched_at: last_watched.clone(),
                                             watch_count: *watched_count,
-                                            episode_file_count: Some(ep_file_count),
+                                            episode_file_count: Some(cleanable_ep_files),
                                             total_episode_count: Some(total_ep_count),
                                             watched_episodes_count: Some(*watched_count),
                                             seasons: seasons_info,

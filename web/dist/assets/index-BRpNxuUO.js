@@ -775,7 +775,7 @@ All associated watch history, scrobbles, and active playback sessions will be pe
         <h3 style="font-size: 1.15rem; color: var(--text-main); margin-bottom: 6px;">All Clean!</h3>
         <p style="font-size: 0.9rem; max-width: 450px; margin: 0 auto;">No watched films or TV shows currently match your filter criteria in Radarr or Sonarr.</p>
       </div>
-    `:(y.cleanupItemsGrid.innerHTML=e.map(e=>{let t=e.media_type===`movie`,n=e.service===`radarr`?`badge-radarr`:`badge-sonarr`,r=e.service===`radarr`?`Radarr`:`Sonarr`,i=e.last_watched_at?new Date(e.last_watched_at).toLocaleDateString():`Watched`,a=t?`🎬`:`📺`,o=v(e.poster_url),s=o?`<img src="${W(o)}" alt="${W(e.title)}" class="cleanup-card-poster" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=\\'cleanup-card-poster\\' style=\\'display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;\\'>${a}</div>'" />`:`<div class="cleanup-card-poster" style="display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;">${a}</div>`,c=``;if(!t){let t=e.episode_file_count==null?0:e.episode_file_count;c=`<span class="badge-pill" style="background: rgba(255,255,255,0.06); color: var(--text-muted);">${t} Episode File${t===1?``:`s`}</span>`}return`
+    `:(y.cleanupItemsGrid.innerHTML=e.map(e=>{let t=e.media_type===`movie`,n=e.service===`radarr`?`badge-radarr`:`badge-sonarr`,r=e.service===`radarr`?`Radarr`:`Sonarr`,i=e.last_watched_at?new Date(e.last_watched_at).toLocaleDateString():`Watched`,a=t?`🎬`:`📺`,o=v(e.poster_url),s=o?`<img src="${W(o)}" alt="${W(e.title)}" class="cleanup-card-poster" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=\\'cleanup-card-poster\\' style=\\'display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;\\'>${a}</div>'" />`:`<div class="cleanup-card-poster" style="display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;">${a}</div>`,c=``;if(!t){let t=e.episode_file_count==null?0:e.episode_file_count,n=(e.seasons||[]).filter(e=>e.season_number>0&&e.watched&&e.episode_file_count>0),r=n.length>0?n.length<=3?n.map(e=>`S${e.season_number}`).join(`, `):`${n.length} Seasons Watched`:``;c=`${r?`<span class="badge-pill" style="background: rgba(52,211,153,0.15); color: #34d399;">${W(r)}</span>`:``}<span class="badge-pill" style="background: rgba(255,255,255,0.06); color: var(--text-muted);">${t} Episode File${t===1?``:`s`}</span>`}return`
       <div class="cleanup-card" data-item-id="${W(e.id)}">
         <div class="cleanup-card-body">
           ${s}
@@ -842,22 +842,22 @@ All associated watch history, scrobbles, and active playback sessions will be pe
         </div>
 
         ${t}
-      `,document.getElementById(`opt-radarr-delete-both`).addEventListener(`click`,()=>ai(e,!0)),document.getElementById(`opt-radarr-delete-entry-only`).addEventListener(`click`,()=>ai(e,!1)),document.getElementById(`opt-cleanup-history-only`).addEventListener(`click`,()=>si(e)));else{let n=e.episode_file_count||0;y.cleanupModalExtraInfo&&(y.cleanupModalExtraInfo.textContent=`Series in Sonarr • ${n} episode file${n===1?``:`s`} on disk • ${e.watched_episodes_count||0} episodes watched`);let r=``;if(e.seasons&&e.seasons.length>0){let t=e.seasons.filter(e=>e.season_number>0&&(e.episode_file_count>0||e.watched));t.length>0&&(r=`
+      `,document.getElementById(`opt-radarr-delete-both`).addEventListener(`click`,()=>ai(e,!0)),document.getElementById(`opt-radarr-delete-entry-only`).addEventListener(`click`,()=>ai(e,!1)),document.getElementById(`opt-cleanup-history-only`).addEventListener(`click`,()=>si(e)));else{let n=e.episode_file_count||0;y.cleanupModalExtraInfo&&(y.cleanupModalExtraInfo.textContent=`Series in Sonarr • ${n} episode file${n===1?``:`s`} on disk • ${e.watched_episodes_count||0} episodes watched`);let r=``;if(e.seasons&&e.seasons.length>0){let t=e.seasons.filter(e=>e.season_number>0&&e.watched&&e.episode_file_count>0);t.length>0&&(r=`
           <div style="margin-top: 10px; border-top: 1px solid var(--border-color); padding-top: 10px;">
-            <div style="font-size: 0.82rem; font-weight: 600; color: var(--text-muted); margin-bottom: 6px;">Delete Individual Seasons & Unmonitor:</div>
+            <div style="font-size: 0.82rem; font-weight: 600; color: var(--text-muted); margin-bottom: 6px;">Delete Fully Watched Seasons & Unmonitor:</div>
             <div style="display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto;">
-              ${t.map(e=>`
+              ${t.map(e=>{let t=e.total_episode_count>0?`${e.watched_episode_count||0}/${e.total_episode_count} watched • `:``,n=e.size_on_disk>0?` • ${ni(e.size_on_disk)}`:``;return`
                 <div class="season-cleanup-row">
                   <div>
                     <strong>Season ${e.season_number}</strong>
-                    <span style="font-size: 0.78rem; color: var(--text-dim); margin-left: 6px;">(${e.episode_file_count} file${e.episode_file_count===1?``:`s`})</span>
-                    ${e.watched?`<span class="badge-pill" style="font-size:0.68rem;background:rgba(52,211,153,0.15);color:#34d399;margin-left:4px;">Watched</span>`:``}
+                    <span style="font-size: 0.78rem; color: var(--text-dim); margin-left: 6px;">(${t}${e.episode_file_count} file${e.episode_file_count===1?``:`s`}${n})</span>
+                    <span class="badge-pill" style="font-size:0.68rem;background:rgba(52,211,153,0.15);color:#34d399;margin-left:4px;">Watched</span>
                   </div>
                   <button type="button" class="btn btn-outline btn-sm btn-delete-season" data-season="${e.season_number}" style="padding: 2px 8px; font-size: 0.75rem; color: #fb923c; border-color: rgba(251,146,60,0.4);">
                     Delete Season Files
                   </button>
                 </div>
-              `).join(``)}
+              `}).join(``)}
             </div>
           </div>
         `)}y.cleanupModalOptions&&(y.cleanupModalOptions.innerHTML=`
