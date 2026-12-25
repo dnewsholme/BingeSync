@@ -12176,3 +12176,145 @@ async fn test_paused_session_reopened_days_later_without_playback_not_duplicated
         .unwrap();
     assert_eq!(count_after_play, 2);
 }
+
+#[tokio::test]
+async fn test_webhook_update_preserves_overview_and_tvdb_fetches_translations() {
+    let (app, pool, _config) = setup_test_app().await;
+
+    let user_id = "user_overview_fix";
+    let webhook_token = "wh_overview_fix";
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, webhook_token, role) VALUES (?, ?, ?, ?, 'user')",
+    )
+    .bind(user_id)
+    .bind("overview_fix@test.local")
+    .bind("Overview Fix User")
+    .bind(webhook_token)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Existing in_progress scrobble created without overview (e.g. by active-session poller)
+    let now_str = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO scrobbles (id, user_id, title, media_type, year, rating_key, duration_ms, view_offset_ms, progress_percent, watch_status, overview, watched_at, created_at) VALUES (?, ?, 'Wicker', 'movie', 2025, 'rk-wicker', 6000000, 120000, 2, 'in_progress', NULL, ?, ?)",
+    )
+    .bind("scrob-wicker")
+    .bind(user_id)
+    .bind(&now_str)
+    .bind(&now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let scrobble_payload = json!({
+        "event": "media.scrobble",
+        "Player": { "title": "Apple TV" },
+        "Metadata": {
+            "type": "movie",
+            "title": "Wicker",
+            "year": 2025,
+            "duration": 6_000_000,
+            "viewOffset": 5_800_000,
+            "ratingKey": "rk-wicker",
+            "summary": "A magical romantic comedy from Plex metadata."
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/webhooks/plex/{}", webhook_token))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(scrobble_payload.to_string()))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let stored_overview: Option<String> = sqlx::query_scalar(
+        "SELECT overview FROM scrobbles WHERE id = 'scrob-wicker'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_overview.as_deref(),
+        Some("A magical romantic comedy from Plex metadata.")
+    );
+
+    // 2. TvdbClient::get_movie_extended reads ?meta=translations and falls back to /movies/{id}/translations/eng
+    let mock_tvdb = axum::Router::new()
+        .route(
+            "/login",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "success",
+                    "data": { "token": "mock-token" }
+                }))
+            }),
+        )
+        .route(
+            "/movies/111/extended",
+            axum::routing::get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                assert_eq!(q.get("meta").map(String::as_str), Some("translations"));
+                axum::Json(serde_json::json!({
+                    "status": "success",
+                    "data": {
+                        "id": 111,
+                        "name": "Wicker",
+                        "translations": {
+                            "overviewTranslations": [
+                                { "language": "eng", "overview": "English overview from meta=translations." }
+                            ]
+                        }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/movies/222/extended",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "success",
+                    "data": {
+                        "id": 222,
+                        "name": "The Polar Express"
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/movies/222/translations/eng",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "success",
+                    "data": {
+                        "language": "eng",
+                        "overview": "English overview from translations fallback endpoint."
+                    }
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_tvdb).await.unwrap();
+    });
+
+    let client = bingesync::api::tvdb::TvdbClient::new(
+        format!("http://{}", addr),
+        "test-key".to_string(),
+        None,
+    );
+
+    let meta_111 = client.get_movie_extended("111").await.unwrap();
+    assert_eq!(
+        meta_111.overview.as_deref(),
+        Some("English overview from meta=translations.")
+    );
+
+    let meta_222 = client.get_movie_extended("222").await.unwrap();
+    assert_eq!(
+        meta_222.overview.as_deref(),
+        Some("English overview from translations fallback endpoint.")
+    );
+}

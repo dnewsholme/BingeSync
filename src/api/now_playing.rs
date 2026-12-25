@@ -830,7 +830,7 @@ pub(crate) async fn sync_active_session_scrobble(state: &AppState, session: &Act
         } else {
             None
         };
-        let _ = sqlx::query(
+        let res = sqlx::query(
             r#"
             INSERT INTO scrobbles (
                 id, user_id, title, media_type, grandparent_title,
@@ -871,6 +871,10 @@ pub(crate) async fn sync_active_session_scrobble(state: &AppState, session: &Act
         .bind(&now_str)
         .execute(&state.pool)
         .await;
+        if res.is_ok() {
+            state.image_notify.notify_one();
+            state.metadata_notify.notify_one();
+        }
     }
 }
 

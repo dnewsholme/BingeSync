@@ -689,5 +689,12 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         "#
     ).execute(pool).await;
 
+    // Queue matched scrobbles that are still missing overview (e.g. TVDB v4 without ?meta=translations) for re-enrichment
+    let _ = sqlx::query(
+        "UPDATE scrobbles SET metadata_updated_at = NULL WHERE (overview IS NULL OR overview = '') AND ((tvdb_id IS NOT NULL AND tvdb_id != '') OR (tmdb_id IS NOT NULL AND tmdb_id != ''))"
+    )
+    .execute(pool)
+    .await;
+
     Ok(())
 }

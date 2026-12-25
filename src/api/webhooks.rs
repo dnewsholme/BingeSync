@@ -225,6 +225,9 @@ pub(crate) struct ExistingScrobbleMatch {
     progress_percent: Option<i64>,
     view_offset_ms: Option<i64>,
     duration_ms: Option<i64>,
+    overview: Option<String>,
+    genres: Option<String>,
+    thumb_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -890,7 +893,7 @@ pub(crate) async fn find_existing_webhook_scrobble(
     if media_type == "episode" {
         sqlx::query_as::<_, ExistingScrobbleMatch>(
             r#"
-            SELECT id, watch_status, progress_percent, view_offset_ms, duration_ms
+            SELECT id, watch_status, progress_percent, view_offset_ms, duration_ms, overview, genres, thumb_url
             FROM scrobbles
             WHERE user_id = ?
               AND media_type = 'episode'
@@ -921,7 +924,7 @@ pub(crate) async fn find_existing_webhook_scrobble(
     } else {
         sqlx::query_as::<_, ExistingScrobbleMatch>(
             r#"
-            SELECT id, watch_status, progress_percent, view_offset_ms, duration_ms
+            SELECT id, watch_status, progress_percent, view_offset_ms, duration_ms, overview, genres, thumb_url
             FROM scrobbles
             WHERE user_id = ?
               AND media_type = 'movie'
@@ -1600,6 +1603,7 @@ async fn process_webhook(
                 view_offset_ms = ?,
                 duration_ms = COALESCE(NULLIF(?, 0), duration_ms),
                 watched_at = ?,
+                overview = COALESCE(NULLIF(overview, ''), ?),
                 thumb_url = COALESCE(thumb_url, ?),
                 genres = COALESCE(genres, ?),
                 directors = COALESCE(directors, ?),
@@ -1629,6 +1633,7 @@ async fn process_webhook(
         .bind(final_offset)
         .bind(effective_duration)
         .bind(&now_str)
+        .bind(&overview)
         .bind(&thumb_url)
         .bind(&genres)
         .bind(&directors)
@@ -1659,6 +1664,19 @@ async fn process_webhook(
                 Json(serde_json::json!({ "error": format!("Failed to update scrobble: {}", e) })),
             )
         })?;
+
+        let has_thumb = existing.thumb_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || thumb_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_overview = existing.overview.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || overview.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_genres = existing.genres.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || genres.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_thumb {
+            state.image_notify.notify_one();
+        }
+        if !has_overview || !has_genres {
+            state.metadata_notify.notify_one();
+        }
 
         (Some(existing.id), final_status.to_string(), final_progress, final_offset, effective_duration)
     } else {
@@ -2587,6 +2605,7 @@ async fn process_jellyfin_or_emby_webhook(
                 view_offset_ms = ?,
                 duration_ms = COALESCE(NULLIF(?, 0), duration_ms),
                 watched_at = ?,
+                overview = COALESCE(NULLIF(overview, ''), ?),
                 thumb_url = COALESCE(thumb_url, ?),
                 genres = COALESCE(genres, ?),
                 source = COALESCE(source, ?),
@@ -2614,6 +2633,7 @@ async fn process_jellyfin_or_emby_webhook(
         .bind(final_offset)
         .bind(effective_duration)
         .bind(&now_str)
+        .bind(&overview)
         .bind(&thumb_url)
         .bind(&genres)
         .bind(&source_name)
@@ -2642,6 +2662,19 @@ async fn process_jellyfin_or_emby_webhook(
                 Json(serde_json::json!({ "error": format!("Failed to update scrobble: {}", e) })),
             )
         })?;
+
+        let has_thumb = existing.thumb_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || thumb_url.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_overview = existing.overview.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || overview.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_genres = existing.genres.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || genres.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_thumb {
+            state.image_notify.notify_one();
+        }
+        if !has_overview || !has_genres {
+            state.metadata_notify.notify_one();
+        }
 
         (Some(existing.id), final_status.to_string(), final_progress, final_offset, effective_duration)
     } else {

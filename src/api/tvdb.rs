@@ -406,7 +406,30 @@ impl TvdbClient {
         Ok(results.into_iter().next())
     }
 
-    /// Fetch extended series information from /series/{id}/extended with fallback to base /series/{id}
+    /// Fetch English overview fallback from TheTVDB v4 /{entity}/{id}/translations/eng
+    async fn fetch_translation_overview(&self, entity: &str, clean_id: &str, token: &str) -> Option<String> {
+        let url = format!("{}/{}/{}/translations/eng", self.base_url, entity, clean_id);
+        let resp = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let json_val: serde_json::Value = resp.json().await.ok()?;
+        json_val
+            .get("data")
+            .and_then(|d| d.get("overview"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Fetch extended series information from /series/{id}/extended?meta=translations with fallback to base /series/{id}
     pub async fn get_series_extended(&self, series_id: &str) -> Result<TvdbMetadata, String> {
         let clean_id = series_id
             .strip_prefix("series-")
@@ -415,7 +438,7 @@ impl TvdbClient {
 
         tracing::info!(series_id = %clean_id, "Fetching series extended metadata from TheTVDB");
         let token = self.get_token().await?;
-        let url = format!("{}/series/{}/extended", self.base_url, clean_id);
+        let url = format!("{}/series/{}/extended?meta=translations", self.base_url, clean_id);
 
         let resp = self
             .client
@@ -430,7 +453,11 @@ impl TvdbClient {
                 if let Ok(json_val) = r.json::<serde_json::Value>().await {
                     if let Some(data) = json_val.get("data") {
                         tracing::info!(series_id = %clean_id, "Successfully fetched series extended metadata from TheTVDB");
-                        return Ok(parse_extended_metadata(data));
+                        let mut meta = parse_extended_metadata(data);
+                        if meta.overview.is_none() {
+                            meta.overview = self.fetch_translation_overview("series", clean_id, &token).await;
+                        }
+                        return Ok(meta);
                     }
                 }
             }
@@ -454,7 +481,11 @@ impl TvdbClient {
             if let Ok(json_val) = resp2.json::<serde_json::Value>().await {
                 if let Some(data) = json_val.get("data") {
                     tracing::info!(series_id = %clean_id, "Successfully fetched series base metadata from TheTVDB");
-                    return Ok(parse_extended_metadata(data));
+                    let mut meta = parse_extended_metadata(data);
+                    if meta.overview.is_none() {
+                        meta.overview = self.fetch_translation_overview("series", clean_id, &token).await;
+                    }
+                    return Ok(meta);
                 }
             }
         }
@@ -529,7 +560,7 @@ impl TvdbClient {
         Ok(Vec::new())
     }
 
-    /// Fetch extended movie information from /movies/{id}/extended with fallback to base /movies/{id}
+    /// Fetch extended movie information from /movies/{id}/extended?meta=translations with fallback to base /movies/{id}
     pub async fn get_movie_extended(&self, movie_id: &str) -> Result<TvdbMetadata, String> {
         let clean_id = movie_id
             .strip_prefix("movie-")
@@ -538,7 +569,7 @@ impl TvdbClient {
 
         tracing::info!(movie_id = %clean_id, "Fetching movie extended metadata from TheTVDB");
         let token = self.get_token().await?;
-        let url = format!("{}/movies/{}/extended", self.base_url, clean_id);
+        let url = format!("{}/movies/{}/extended?meta=translations", self.base_url, clean_id);
 
         let resp = self
             .client
@@ -553,7 +584,11 @@ impl TvdbClient {
                 if let Ok(json_val) = r.json::<serde_json::Value>().await {
                     if let Some(data) = json_val.get("data") {
                         tracing::info!(movie_id = %clean_id, "Successfully fetched movie extended metadata from TheTVDB");
-                        return Ok(parse_extended_metadata(data));
+                        let mut meta = parse_extended_metadata(data);
+                        if meta.overview.is_none() {
+                            meta.overview = self.fetch_translation_overview("movies", clean_id, &token).await;
+                        }
+                        return Ok(meta);
                     }
                 }
             }
@@ -577,7 +612,11 @@ impl TvdbClient {
             if let Ok(json_val) = resp2.json::<serde_json::Value>().await {
                 if let Some(data) = json_val.get("data") {
                     tracing::info!(movie_id = %clean_id, "Successfully fetched movie base metadata from TheTVDB");
-                    return Ok(parse_extended_metadata(data));
+                    let mut meta = parse_extended_metadata(data);
+                    if meta.overview.is_none() {
+                        meta.overview = self.fetch_translation_overview("movies", clean_id, &token).await;
+                    }
+                    return Ok(meta);
                 }
             }
         }
@@ -700,15 +739,23 @@ fn parse_extended_metadata(data: &serde_json::Value) -> TvdbMetadata {
         .or_else(|| {
             data.get("translations").and_then(|tr| {
                 if let Some(arr) = tr.get("overviewTranslations").and_then(|v| v.as_array()) {
+                    let mut fallback: Option<String> = None;
                     for item in arr {
                         let lang = item.get("language").and_then(|v| v.as_str()).unwrap_or("");
-                        if lang == "eng" || lang == "en" {
-                            if let Some(ov) = item.get("overview").and_then(|v| v.as_str()) {
-                                if !ov.trim().is_empty() {
-                                    return Some(ov.trim().to_string());
+                        if let Some(ov) = item.get("overview").and_then(|v| v.as_str()) {
+                            let trimmed = ov.trim();
+                            if !trimmed.is_empty() {
+                                if lang == "eng" || lang == "en" {
+                                    return Some(trimmed.to_string());
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some(trimmed.to_string());
                                 }
                             }
                         }
+                    }
+                    if fallback.is_some() {
+                        return fallback;
                     }
                 }
                 tr.get("eng")
