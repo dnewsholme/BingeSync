@@ -231,6 +231,7 @@ pub(crate) struct ExistingScrobbleMatch {
 struct PlexPlaybackDetails {
     duration_ms: Option<i64>,
     view_offset_ms: Option<i64>,
+    player_state: Option<String>,
     resolution: Option<String>,
     hdr_format: Option<String>,
     audio_codec: Option<String>,
@@ -296,11 +297,18 @@ fn extract_plex_entry_details(entry: &serde_json::Value, include_offset: bool) -
 
     let duration_ms = helper_meta.resolved_duration();
     let view_offset_ms = if include_offset { helper_meta.view_offset } else { None };
+    let player_state = entry
+        .get("Player")
+        .and_then(|p| p.get("state"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let (resolution, hdr_format, audio_codec, audio_channels, video_codec) = helper_meta.resolved_media_specs();
 
     PlexPlaybackDetails {
         duration_ms,
         view_offset_ms,
+        player_state,
         resolution,
         hdr_format,
         audio_codec,
@@ -541,6 +549,8 @@ pub async fn resolve_fallback_duration_ms(
 struct ActiveSessionSnapshot {
     state: String,
     view_offset_ms: i64,
+    #[sqlx(default)]
+    initial_view_offset_ms: Option<i64>,
     duration_ms: i64,
     updated_at: String,
 }
@@ -554,7 +564,7 @@ async fn fetch_active_session_for_item(
 ) -> Option<ActiveSessionSnapshot> {
     sqlx::query_as::<_, ActiveSessionSnapshot>(
         r#"
-        SELECT state, view_offset_ms, duration_ms, updated_at
+        SELECT state, view_offset_ms, initial_view_offset_ms, duration_ms, updated_at
         FROM active_sessions
         WHERE user_id = ?
           AND media_type = ?
@@ -615,7 +625,7 @@ fn estimate_view_offset_from_session_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_last_paused_offset_ms(
+pub(crate) async fn fetch_last_paused_offset_ms(
     pool: &sqlx::SqlitePool,
     user_id: &str,
     media_type: &str,
@@ -699,11 +709,88 @@ async fn fetch_last_paused_offset_ms(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn has_prior_scrobble_for_item(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    media_type: &str,
+    title: &str,
+    grandparent_title: Option<&str>,
+    season_number: Option<i32>,
+    episode_number: Option<i32>,
+    tmdb_id: Option<&str>,
+    imdb_id: Option<&str>,
+    guid: Option<&str>,
+    rating_key: Option<&str>,
+) -> bool {
+    let exists: i64 = if media_type == "episode" {
+        sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM scrobbles
+            WHERE user_id = ?
+              AND media_type = 'episode'
+              AND (
+                  (LOWER(TRIM(COALESCE(grandparent_title, ''))) = LOWER(TRIM(?)) AND season_number = ? AND episode_number = ?)
+                  OR (LOWER(TRIM(title)) = LOWER(TRIM(?)) AND season_number = ? AND episode_number = ?)
+                  OR (guid IS NOT NULL AND guid = ?)
+                  OR (rating_key IS NOT NULL AND rating_key = ?)
+              )
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id)
+        .bind(grandparent_title.unwrap_or(""))
+        .bind(season_number)
+        .bind(episode_number)
+        .bind(title)
+        .bind(season_number)
+        .bind(episode_number)
+        .bind(guid)
+        .bind(rating_key)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+    } else {
+        sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM scrobbles
+            WHERE user_id = ?
+              AND media_type = 'movie'
+              AND (
+                  LOWER(TRIM(title)) = LOWER(TRIM(?))
+                  OR (? IS NOT NULL AND ? != '' AND tmdb_id = ?)
+                  OR (? IS NOT NULL AND ? != '' AND imdb_id = ?)
+                  OR (guid IS NOT NULL AND guid = ?)
+                  OR (rating_key IS NOT NULL AND rating_key = ?)
+              )
+            LIMIT 1
+            "#,
+        )
+        .bind(user_id)
+        .bind(title)
+        .bind(tmdb_id)
+        .bind(tmdb_id)
+        .bind(tmdb_id)
+        .bind(imdb_id)
+        .bind(imdb_id)
+        .bind(imdb_id)
+        .bind(guid)
+        .bind(rating_key)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+    };
+    exists > 0
+}
+
 /// Gate webhook scrobbling so re-opening or closing a paused item without watching >= 1 minute does not log or bump a watch.
 #[allow(clippy::too_many_arguments)]
 fn should_record_webhook_scrobble(
     is_explicit_complete: bool,
     is_pause_or_stop: bool,
+    is_resume_or_reopen: bool,
     raw_view_offset_ms: i64,
     view_offset_val: i64,
     duration_val: i64,
@@ -711,6 +798,7 @@ fn should_record_webhook_scrobble(
     playing_elapsed_ms: i64,
     existing_scrobble_offset_ms: Option<i64>,
     last_paused_offset_ms: i64,
+    has_prior_scrobble: bool,
 ) -> bool {
     if is_explicit_complete {
         return true;
@@ -726,13 +814,34 @@ fn should_record_webhook_scrobble(
         return false;
     }
 
+    if is_resume_or_reopen && existing_scrobble_offset_ms.is_none() {
+        return false;
+    }
+
     if is_pause_or_stop {
-        if prior_session.is_none() && raw_view_offset_ms == 0 {
+        if prior_session.is_none()
+            && existing_scrobble_offset_ms.is_none()
+            && (raw_view_offset_ms == 0 || has_prior_scrobble)
+        {
             return false;
         }
         if let Some(sess) = prior_session {
+            let base = sess
+                .initial_view_offset_ms
+                .filter(|&v| v > 0)
+                .unwrap_or(sess.view_offset_ms);
             if sess.state != "playing"
-                && (raw_view_offset_ms == 0 || (raw_view_offset_ms - sess.view_offset_ms).abs() < min_watch_ms)
+                && (raw_view_offset_ms == 0 || (view_offset_val - base).abs() < min_watch_ms)
+            {
+                return false;
+            }
+            if base > 0 && (view_offset_val - base).abs() < min_watch_ms {
+                return false;
+            }
+            if has_prior_scrobble
+                && base == 0
+                && existing_scrobble_offset_ms.is_none()
+                && view_offset_val > playing_elapsed_ms.saturating_add(min_watch_ms)
             {
                 return false;
             }
@@ -746,18 +855,19 @@ fn should_record_webhook_scrobble(
         {
             return false;
         }
-    } else if let Some(sess) = prior_session {
-        if sess.view_offset_ms > 0
-            && (view_offset_val - sess.view_offset_ms).abs() < min_watch_ms
-            && playing_elapsed_ms < min_watch_ms
-        {
+    } else {
+        if let Some(sess) = prior_session {
+            let base = sess
+                .initial_view_offset_ms
+                .filter(|&v| v > 0)
+                .unwrap_or(sess.view_offset_ms);
+            if base > 0 && (view_offset_val - base).abs() < min_watch_ms {
+                return false;
+            }
+        }
+        if last_paused_offset_ms > 0 && (view_offset_val - last_paused_offset_ms).abs() < min_watch_ms {
             return false;
         }
-    } else if last_paused_offset_ms > 0
-        && (view_offset_val - last_paused_offset_ms).abs() < min_watch_ms
-        && playing_elapsed_ms < min_watch_ms
-    {
-        return false;
     }
 
     true
@@ -1284,6 +1394,7 @@ async fn process_webhook(
 
     let is_scrobble_event = payload.event == "media.scrobble";
     let raw_view_offset_ms = view_offset_val;
+    let mut live_plex_player_state: Option<String> = None;
 
     if rating_key.is_some() && (duration_ms.is_none() || (view_offset_val == 0 && !is_scrobble_event)) {
         if let Some(details) = fetch_plex_playback_details(
@@ -1303,6 +1414,9 @@ async fn process_webhook(
                 if let Some(vo) = details.view_offset_ms {
                     view_offset_val = vo;
                 }
+            }
+            if live_plex_player_state.is_none() {
+                live_plex_player_state = details.player_state;
             }
             if resolution.is_none() {
                 resolution = details.resolution;
@@ -1394,7 +1508,7 @@ async fn process_webhook(
     )
     .await;
 
-    let last_paused_offset_ms = if !is_scrobble_event && existing.is_none() && prior_session.is_none() {
+    let last_paused_offset_ms = if !is_scrobble_event && existing.is_none() {
         fetch_last_paused_offset_ms(
             &state.pool,
             &user.id,
@@ -1412,11 +1526,35 @@ async fn process_webhook(
     } else {
         0
     };
+    let has_prior_scrobble = if !is_scrobble_event && existing.is_none() {
+        has_prior_scrobble_for_item(
+            &state.pool,
+            &user.id,
+            &media_type,
+            &title,
+            grandparent_title.as_deref(),
+            season_number,
+            episode_number,
+            tmdb_id.as_deref(),
+            imdb_id.as_deref(),
+            guid.as_deref(),
+            rating_key.as_deref(),
+        )
+        .await
+    } else {
+        false
+    };
 
     let is_pause_or_stop = matches!(payload.event.as_str(), "media.pause" | "media.stop");
+    let is_resume_or_reopen = payload.event == "media.resume"
+        || (payload.event == "media.play"
+            && has_prior_scrobble
+            && existing.is_none()
+            && prior_session.is_none());
     let should_scrobble = should_record_webhook_scrobble(
         is_scrobble_event,
         is_pause_or_stop,
+        is_resume_or_reopen,
         raw_view_offset_ms,
         view_offset_val,
         duration_val,
@@ -1424,6 +1562,7 @@ async fn process_webhook(
         playing_elapsed_ms,
         existing.as_ref().and_then(|e| e.view_offset_ms),
         last_paused_offset_ms,
+        has_prior_scrobble,
     );
 
     let player_name = payload.player.as_ref().and_then(|p| p.product.clone()).or_else(|| payload.player.as_ref().and_then(|p| p.title.clone()));
@@ -1740,7 +1879,9 @@ async fn process_webhook(
         }
 
         "media.play" | "media.resume" | "media.pause" => {
-            let state_str = if payload.event == "media.pause" {
+            let state_str = if payload.event == "media.pause"
+                || live_plex_player_state.as_deref() == Some("paused")
+            {
                 "paused"
             } else {
                 "playing"
@@ -1750,6 +1891,17 @@ async fn process_webhook(
             if should_update_session {
                 let session_id = Uuid::new_v4().to_string();
                 let player_title = payload.player.as_ref().and_then(|p| p.title.clone());
+                let initial_offset_to_store = prior_session
+                    .as_ref()
+                    .and_then(|s| s.initial_view_offset_ms)
+                    .filter(|&v| v > 0)
+                    .or_else(|| {
+                        prior_session
+                            .as_ref()
+                            .map(|s| s.view_offset_ms)
+                            .filter(|&v| v > 0)
+                    })
+                    .unwrap_or(eff_offset);
 
                 // Upsert active session
                 let _ = sqlx::query("DELETE FROM active_sessions WHERE user_id = ?")
@@ -1765,8 +1917,8 @@ async fn process_webhook(
                         source, source_user,
                         player_name, device_name, platform, is_local,
                         resolution, hdr_format, audio_codec, audio_channels, video_codec, content_rating,
-                        view_offset_ms, duration_ms, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        view_offset_ms, initial_view_offset_ms, duration_ms, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(&session_id)
@@ -1793,6 +1945,7 @@ async fn process_webhook(
                 .bind(&video_codec)
                 .bind(&content_rating)
                 .bind(eff_offset)
+                .bind(initial_offset_to_store)
                 .bind(eff_duration)
                 .bind(&now_str)
                 .execute(&state.pool)
@@ -2348,7 +2501,7 @@ async fn process_jellyfin_or_emby_webhook(
     let original_language = payload.resolved_original_language();
     let content_rating = payload.resolved_content_rating();
 
-    let last_paused_offset_ms = if !played_flag && existing.is_none() && prior_session.is_none() {
+    let last_paused_offset_ms = if !played_flag && existing.is_none() {
         fetch_last_paused_offset_ms(
             &state.pool,
             &user.id,
@@ -2366,11 +2519,34 @@ async fn process_jellyfin_or_emby_webhook(
     } else {
         0
     };
+    let has_prior_scrobble = if !played_flag && existing.is_none() {
+        has_prior_scrobble_for_item(
+            &state.pool,
+            &user.id,
+            &media_type,
+            &title,
+            grandparent_title.as_deref(),
+            season_number,
+            episode_number,
+            tmdb_id.as_deref(),
+            imdb_id.as_deref(),
+            guid.as_deref(),
+            rating_key.as_deref(),
+        )
+        .await
+    } else {
+        false
+    };
 
     let is_pause_or_stop = is_pause || is_stop;
+    let is_resume_or_reopen = is_start
+        && has_prior_scrobble
+        && existing.is_none()
+        && prior_session.is_none();
     let should_scrobble = should_record_webhook_scrobble(
         played_flag,
         is_pause_or_stop,
+        is_resume_or_reopen,
         raw_view_offset_ms,
         view_offset_val,
         duration_val,
@@ -2378,6 +2554,7 @@ async fn process_jellyfin_or_emby_webhook(
         playing_elapsed_ms,
         existing.as_ref().and_then(|e| e.view_offset_ms),
         last_paused_offset_ms,
+        has_prior_scrobble,
     );
 
     let (scrobble_id, eff_status, eff_progress, eff_offset, eff_duration) = if !should_scrobble {
@@ -2750,6 +2927,17 @@ async fn process_jellyfin_or_emby_webhook(
         if should_update_session {
             let session_id = Uuid::new_v4().to_string();
             let player_title = payload.device_name.clone().or(payload.client.clone());
+            let initial_offset_to_store = prior_session
+                .as_ref()
+                .and_then(|s| s.initial_view_offset_ms)
+                .filter(|&v| v > 0)
+                .or_else(|| {
+                    prior_session
+                        .as_ref()
+                        .map(|s| s.view_offset_ms)
+                        .filter(|&v| v > 0)
+                })
+                .unwrap_or(eff_offset);
 
             let _ = sqlx::query("DELETE FROM active_sessions WHERE user_id = ?")
                 .bind(&user.id)
@@ -2764,8 +2952,8 @@ async fn process_jellyfin_or_emby_webhook(
                     source, source_user,
                     player_name, device_name, platform, is_local,
                     resolution, hdr_format, audio_codec, audio_channels, video_codec, content_rating,
-                    view_offset_ms, duration_ms, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    view_offset_ms, initial_view_offset_ms, duration_ms, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(&session_id)
@@ -2792,6 +2980,7 @@ async fn process_jellyfin_or_emby_webhook(
             .bind(&video_codec)
             .bind(&content_rating)
             .bind(eff_offset)
+            .bind(initial_offset_to_store)
             .bind(eff_duration)
             .bind(&now_str)
             .execute(&state.pool)

@@ -12032,3 +12032,147 @@ async fn test_reopened_paused_item_under_one_minute_not_scrobbled() {
     .unwrap();
     assert_eq!(latest_offset, Some(2_460_000));
 }
+
+#[tokio::test]
+async fn test_paused_session_reopened_days_later_without_playback_not_duplicated() {
+    let (app, pool, config) = setup_test_app().await;
+
+    let user_id = "user_stale_paused_days";
+    let webhook_token = "wh_stale_paused_days";
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, webhook_token, role) VALUES (?, ?, ?, ?, 'user')",
+    )
+    .bind(user_id)
+    .bind("stale_paused@test.local")
+    .bind("Stale Paused User")
+    .bind(webhook_token)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let jwt = create_jwt(user_id, "stale_paused@test.local", &config.jwt_secret).unwrap();
+
+    let send_plex_event = |event: &str, title: &str, rating_key: &str, view_offset: i64| {
+        let app = app.clone();
+        let token = webhook_token.to_string();
+        let payload = json!({
+            "event": event,
+            "Player": { "title": "Apple TV" },
+            "Metadata": {
+                "type": "movie",
+                "title": title,
+                "year": 2020,
+                "duration": 6_000_000,
+                "viewOffset": view_offset,
+                "ratingKey": rating_key
+            }
+        });
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/webhooks/plex/{}", token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    // Seed a scrobble from 4 days ago (with NULL view_offset_ms, e.g. imported watch)
+    let four_days_ago = (chrono::Utc::now() - chrono::Duration::days(4)).to_rfc3339();
+    sqlx::query(
+        "INSERT INTO scrobbles (id, user_id, title, media_type, year, rating_key, duration_ms, view_offset_ms, progress_percent, watch_status, watched_at, created_at) VALUES (?, ?, 'Tenet', 'movie', 2020, 'rk-tenet', 6000000, NULL, 45, 'in_progress', ?, ?)",
+    )
+    .bind("old-null-offset-scrobble")
+    .bind(user_id)
+    .bind(&four_days_ago)
+    .bind(&four_days_ago)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Re-open days later via media.resume with old offset -> must NOT record a second watch
+    assert_eq!(
+        send_plex_event("media.resume", "Tenet", "rk-tenet", 2_700_000).await.status(),
+        StatusCode::OK
+    );
+
+    // 2. Simulate session sitting open for 5 minutes at the exact same offset, then stopping
+    let five_mins_ago = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    sqlx::query("UPDATE active_sessions SET updated_at = ? WHERE user_id = ?")
+        .bind(&five_mins_ago)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send_plex_event("media.stop", "Tenet", "rk-tenet", 2_700_000).await.status(),
+        StatusCode::OK
+    );
+
+    // 3. Re-open via media.play with viewOffset=0, then media.pause with old offset
+    assert_eq!(
+        send_plex_event("media.play", "Tenet", "rk-tenet", 0).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_plex_event("media.pause", "Tenet", "rk-tenet", 2_700_000).await.status(),
+        StatusCode::OK
+    );
+
+    // 4. Orphan media.stop / media.pause carrying old offset when no session exists
+    let _ = sqlx::query("DELETE FROM active_sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&pool)
+        .await;
+    assert_eq!(
+        send_plex_event("media.pause", "Tenet", "rk-tenet", 2_700_000).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_plex_event("media.stop", "Tenet", "rk-tenet", 2_700_000).await.status(),
+        StatusCode::OK
+    );
+
+    // 5. Polling /api/v1/now-playing while a paused session exists with the same offset must not scrobble
+    sqlx::query(
+        "INSERT INTO active_sessions (id, user_id, title, media_type, state, view_offset_ms, initial_view_offset_ms, duration_ms, updated_at) VALUES (?, ?, 'Tenet', 'movie', 'paused', 2700000, 2700000, 6000000, ?)",
+    )
+    .bind("sess-paused-tenet")
+    .bind(user_id)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let np_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/now-playing")
+        .header(header::AUTHORIZATION, format!("Bearer {}", jwt))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(np_req).await.unwrap().status(), StatusCode::OK);
+
+    let count_before_play: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count_before_play, 1);
+
+    // 6. Genuinely resuming and advancing >= 1 minute DOES record the new watch
+    assert_eq!(
+        send_plex_event("media.play", "Tenet", "rk-tenet", 2_700_000).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_plex_event("media.pause", "Tenet", "rk-tenet", 2_820_000).await.status(),
+        StatusCode::OK
+    );
+
+    let count_after_play: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scrobbles WHERE user_id = ?")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count_after_play, 2);
+}

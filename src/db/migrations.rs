@@ -101,6 +101,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             video_codec TEXT,
             content_rating TEXT,
             view_offset_ms INTEGER NOT NULL DEFAULT 0,
+            initial_view_offset_ms INTEGER DEFAULT NULL,
             duration_ms INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
@@ -361,6 +362,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     let _ = sqlx::query("ALTER TABLE active_sessions ADD COLUMN audio_channels TEXT").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE active_sessions ADD COLUMN video_codec TEXT").execute(pool).await;
     let _ = sqlx::query("ALTER TABLE active_sessions ADD COLUMN content_rating TEXT").execute(pool).await;
+    let _ = sqlx::query("ALTER TABLE active_sessions ADD COLUMN initial_view_offset_ms INTEGER DEFAULT NULL").execute(pool).await;
 
     // Indexes for TheTVDB & TMDB entity IDs
     let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_scrobbles_tvdb_id ON scrobbles(tvdb_id)").execute(pool).await;

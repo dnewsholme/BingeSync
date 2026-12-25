@@ -364,6 +364,8 @@ pub struct ActiveSession {
     #[sqlx(default)]
     pub content_rating: Option<String>,
     pub view_offset_ms: i64,
+    #[sqlx(default)]
+    pub initial_view_offset_ms: Option<i64>,
     pub duration_ms: i64,
     pub updated_at: String,
 }

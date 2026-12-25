@@ -127,6 +127,27 @@ async fn update_session_snapshot(
     live_state: &str,
     now_str: &str,
 ) {
+    let prev_offset = session.view_offset_ms;
+    let elapsed_ms = match (
+        chrono::DateTime::parse_from_rfc3339(now_str),
+        chrono::DateTime::parse_from_rfc3339(&session.updated_at),
+    ) {
+        (Ok(now_dt), Ok(prev_dt)) => {
+            (now_dt.with_timezone(&Utc) - prev_dt.with_timezone(&Utc))
+                .num_milliseconds()
+                .max(0)
+        }
+        _ => 0,
+    };
+
+    if session.initial_view_offset_ms.unwrap_or(0) == 0
+        && prev_offset == 0
+        && live_offset > 0
+        && (live_state == "paused" || live_offset > elapsed_ms.saturating_add(60_000))
+    {
+        session.initial_view_offset_ms = Some(live_offset);
+    }
+
     session.view_offset_ms = live_offset;
     if live_duration > 0 {
         session.duration_ms = live_duration;
@@ -135,9 +156,10 @@ async fn update_session_snapshot(
     session.updated_at = now_str.to_string();
 
     let _ = sqlx::query(
-        "UPDATE active_sessions SET view_offset_ms = ?, duration_ms = ?, state = ?, updated_at = ? WHERE id = ?",
+        "UPDATE active_sessions SET view_offset_ms = ?, initial_view_offset_ms = ?, duration_ms = ?, state = ?, updated_at = ? WHERE id = ?",
     )
     .bind(session.view_offset_ms)
+    .bind(session.initial_view_offset_ms)
     .bind(session.duration_ms)
     .bind(&session.state)
     .bind(&session.updated_at)
@@ -343,8 +365,8 @@ async fn insert_discovered_session(
             source, source_user,
             player_name, device_name, platform, is_local,
             resolution, hdr_format, audio_codec, audio_channels, video_codec, content_rating,
-            view_offset_ms, duration_ms, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            view_offset_ms, initial_view_offset_ms, duration_ms, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(&sess.id)
@@ -371,6 +393,7 @@ async fn insert_discovered_session(
     .bind(&sess.video_codec)
     .bind(&sess.content_rating)
     .bind(sess.view_offset_ms)
+    .bind(sess.initial_view_offset_ms)
     .bind(sess.duration_ms)
     .bind(&sess.updated_at)
     .execute(&state.pool)
@@ -462,6 +485,7 @@ async fn discover_plex_session_for_user(
             .map(|s| s.to_string());
         let is_local = entry.get("Player").and_then(|p| p.get("local")).and_then(|v| v.as_bool());
 
+        let view_offset_ms = json_value_to_pos_i64(entry.get("viewOffset")).unwrap_or(0);
         return Some(ActiveSession {
             id: uuid::Uuid::new_v4().to_string(),
             user_id: user_id.to_string(),
@@ -486,7 +510,8 @@ async fn discover_plex_session_for_user(
             audio_channels: None,
             video_codec: None,
             content_rating: entry.get("contentRating").and_then(|v| v.as_str()).map(|s| s.to_string()),
-            view_offset_ms: json_value_to_pos_i64(entry.get("viewOffset")).unwrap_or(0),
+            view_offset_ms,
+            initial_view_offset_ms: Some(view_offset_ms),
             duration_ms: json_value_to_pos_i64(entry.get("duration")).unwrap_or(0),
             updated_at: now_str.to_string(),
         });
@@ -591,6 +616,7 @@ async fn discover_jellyfin_emby_session_for_user(
             video_codec: None,
             content_rating: item.get("OfficialRating").and_then(|v| v.as_str()).map(|s| s.to_string()),
             view_offset_ms,
+            initial_view_offset_ms: Some(view_offset_ms),
             duration_ms,
             updated_at: now_str.to_string(),
         });
@@ -634,7 +660,6 @@ pub(crate) async fn discover_active_sessions_from_servers(state: &AppState) {
 
         if let Some(sess) = discovered {
             insert_discovered_session(state, &sess).await;
-            sync_active_session_scrobble(state, &sess).await;
         }
     }
 }
@@ -657,8 +682,46 @@ pub(crate) fn interpolate_playing_offset(session: &mut ActiveSession, now: chron
     session.view_offset_ms = estimated;
 }
 
+/// Gate active-session scrobble syncing so a paused or newly discovered session carrying an
+/// old offset from days ago never records a duplicate watch without actual playback progression.
+pub(crate) fn should_sync_active_session_scrobble(
+    state: &str,
+    view_offset_ms: i64,
+    duration_ms: i64,
+    initial_view_offset_ms: Option<i64>,
+    has_existing_today: bool,
+    last_historical_offset_ms: i64,
+) -> bool {
+    let min_watch_ms = if duration_ms > 0 && duration_ms < 60_000 {
+        1_000
+    } else {
+        60_000
+    };
+    if view_offset_ms < min_watch_ms {
+        return false;
+    }
+    if let Some(init_off) = initial_view_offset_ms {
+        if init_off > 0 && (view_offset_ms - init_off).abs() < min_watch_ms {
+            return false;
+        }
+    }
+    if state != "playing"
+        && (initial_view_offset_ms.is_none()
+            || (view_offset_ms - initial_view_offset_ms.unwrap_or(0)).abs() < min_watch_ms)
+    {
+        return false;
+    }
+    if !has_existing_today
+        && last_historical_offset_ms > 0
+        && (view_offset_ms - last_historical_offset_ms).abs() < min_watch_ms
+    {
+        return false;
+    }
+    true
+}
+
 /// Create or update an `in_progress` (or `completed`) scrobble from a live active session
-/// once playback has reached the minimum watch threshold (>= 1 minute for normal items).
+/// once playback has genuinely advanced past the minimum watch threshold (>= 1 minute for normal items).
 pub(crate) async fn sync_active_session_scrobble(state: &AppState, session: &ActiveSession) {
     let min_watch_ms = if session.duration_ms > 0 && session.duration_ms < 60_000 {
         1_000
@@ -698,6 +761,36 @@ pub(crate) async fn sync_active_session_scrobble(state: &AppState, session: &Act
         &six_hours_ago_str,
     )
     .await;
+
+    let last_historical_offset_ms = if existing.is_none() {
+        crate::api::webhooks::fetch_last_paused_offset_ms(
+            &state.pool,
+            &session.user_id,
+            &session.media_type,
+            &session.title,
+            session.grandparent_title.as_deref(),
+            session.season_number,
+            session.episode_number,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    } else {
+        0
+    };
+
+    if !should_sync_active_session_scrobble(
+        &session.state,
+        session.view_offset_ms,
+        session.duration_ms,
+        session.initial_view_offset_ms,
+        existing.is_some(),
+        last_historical_offset_ms,
+    ) {
+        return;
+    }
 
     if let Some(existing) = existing {
         let (final_status, final_progress, final_offset, effective_duration) =
@@ -863,6 +956,7 @@ mod tests {
             video_codec: None,
             content_rating: None,
             view_offset_ms,
+            initial_view_offset_ms: Some(view_offset_ms),
             duration_ms,
             updated_at: updated_at.to_string(),
         }
@@ -938,5 +1032,54 @@ mod tests {
         assert!(username_allowed(Some("alice, bob"), Some("ALICE"), None));
         assert!(username_allowed(Some("alice, 10001"), None, Some("10001")));
         assert!(!username_allowed(Some("alice, bob"), Some("charlie"), Some("10003")));
+    }
+
+    #[test]
+    fn test_should_sync_active_session_scrobble_guards_stale_paused_sessions() {
+        // Paused session discovered days later carrying old offset (no advancement)
+        assert!(!should_sync_active_session_scrobble(
+            "paused",
+            2_280_000,
+            5_640_000,
+            Some(2_280_000),
+            false,
+            2_280_000,
+        ));
+        // Paused session with no initial baseline offset
+        assert!(!should_sync_active_session_scrobble(
+            "paused",
+            2_280_000,
+            5_640_000,
+            None,
+            false,
+            0,
+        ));
+        // Resumed playing session with < 60s advancement
+        assert!(!should_sync_active_session_scrobble(
+            "playing",
+            2_310_000,
+            5_640_000,
+            Some(2_280_000),
+            false,
+            2_280_000,
+        ));
+        // Resumed playing session with >= 60s advancement
+        assert!(should_sync_active_session_scrobble(
+            "playing",
+            2_340_000,
+            5_640_000,
+            Some(2_280_000),
+            false,
+            2_280_000,
+        ));
+        // Session with initial_view_offset_ms = 0 whose offset matches historical paused offset
+        assert!(!should_sync_active_session_scrobble(
+            "playing",
+            2_280_000,
+            5_640_000,
+            Some(0),
+            false,
+            2_280_000,
+        ));
     }
 }
