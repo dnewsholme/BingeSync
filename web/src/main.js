@@ -282,7 +282,13 @@ function getTmdbUrl(item) {
 // Helper: Resolve image URL (resolves relative cached image paths to active API_BASE)
 function resolveImageUrl(url) {
   if (!url) return null;
-  if (url.startsWith('/library/') || url.startsWith('/photo/')) {
+  if (
+    url.startsWith('/library/') ||
+    url.startsWith('/photo/') ||
+    url.includes('/MediaCover/') ||
+    url.startsWith('/radarr/') ||
+    url.startsWith('/sonarr/')
+  ) {
     return null;
   }
   if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
@@ -6716,7 +6722,7 @@ function renderCleanupItems() {
     const fallbackEmoji = isMovie ? '🎬' : '📺';
     const posterImg = resolveImageUrl(item.poster_url);
     const posterHtml = posterImg
-      ? `<img src="${escapeHtml(posterImg)}" alt="${escapeHtml(item.title)}" class="cleanup-card-poster" loading="lazy" onerror="this.outerHTML='<div class=\\'cleanup-card-poster\\' style=\\'display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;\\'>${fallbackEmoji}</div>'" />`
+      ? `<img src="${escapeHtml(posterImg)}" alt="${escapeHtml(item.title)}" class="cleanup-card-poster" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=\\'cleanup-card-poster\\' style=\\'display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;\\'>${fallbackEmoji}</div>'" />`
       : `<div class="cleanup-card-poster" style="display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;">${fallbackEmoji}</div>`;
 
     let extraBadge = '';
@@ -6771,6 +6777,11 @@ function openCleanupModal(item) {
 
   if (el.cleanupModalItemTitle) el.cleanupModalItemTitle.textContent = item.title + (item.year ? ` (${item.year})` : '');
   if (el.cleanupModalPoster) {
+    el.cleanupModalPoster.referrerPolicy = 'no-referrer';
+    el.cleanupModalPoster.onerror = () => {
+      el.cleanupModalPoster.onerror = null;
+      el.cleanupModalPoster.src = './favicon.svg';
+    };
     el.cleanupModalPoster.src = resolveImageUrl(item.poster_url) || './favicon.svg';
   }
   if (el.cleanupModalServiceBadge) {

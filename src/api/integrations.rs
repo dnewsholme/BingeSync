@@ -905,6 +905,34 @@ pub async fn delete_from_sonarr(
     }
 }
 
+fn resolve_cleanup_poster_url(
+    local_thumb: Option<&str>,
+    arr_images: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(t) = local_thumb.map(str::trim).filter(|s| s.starts_with("/api/v1/images/")) {
+        return Some(t.to_string());
+    }
+
+    if let Some(url) = arr_images
+        .and_then(|imgs| imgs.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|img| img.get("coverType").and_then(|c| c.as_str()) == Some("poster"))
+        })
+        .and_then(|p| p.get("remoteUrl").or_else(|| p.get("url")))
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+    {
+        return Some(url.to_string());
+    }
+
+    local_thumb
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|s| s.to_string())
+}
+
 pub async fn fetch_cleanup_items_internal(
     state: &AppState,
     user_id: &str,
@@ -951,7 +979,8 @@ pub async fn fetch_cleanup_items_internal(
 
                 let watched_movies = sqlx::query_as::<_, WatchedMovieRow>(
                     r#"
-                    SELECT title, year, MAX(watched_at) as last_watched, COUNT(*) as watch_count, MAX(thumb_url) as thumb_url
+                    SELECT title, year, MAX(watched_at) as last_watched, COUNT(*) as watch_count,
+                           COALESCE(MAX(CASE WHEN thumb_url LIKE '/api/v1/images/%' THEN thumb_url END), MAX(thumb_url)) as thumb_url
                     FROM scrobbles
                     WHERE user_id = ? AND media_type = 'movie'
                     GROUP BY LOWER(TRIM(title)), year
@@ -1005,13 +1034,10 @@ pub async fn fetch_cleanup_items_internal(
                                     });
 
                                     if let Some(wm) = matched {
-                                        let poster_url = rm.get("images")
-                                            .and_then(|imgs| imgs.as_array())
-                                            .and_then(|arr| arr.iter().find(|img| img.get("coverType").and_then(|c| c.as_str()) == Some("poster")))
-                                            .and_then(|p| p.get("remoteUrl").or_else(|| p.get("url")))
-                                            .and_then(|u| u.as_str())
-                                            .map(|s| s.to_string())
-                                            .or_else(|| wm.thumb_url.clone());
+                                        let poster_url = resolve_cleanup_poster_url(
+                                            wm.thumb_url.as_deref(),
+                                            rm.get("images"),
+                                        );
 
                                         items.push(CleanupItem {
                                             id: format!("radarr:{}", rm_id),
@@ -1099,6 +1125,17 @@ pub async fn fetch_cleanup_items_internal(
                         let entry = show_map.entry(norm).or_insert_with(|| {
                             (ep.last_watched.clone(), ep.thumb_url.clone(), 0, std::collections::HashSet::new())
                         });
+                        if let Some(ref ep_thumb) = ep.thumb_url {
+                            let cur_is_cached = entry
+                                .1
+                                .as_deref()
+                                .is_some_and(|t| t.starts_with("/api/v1/images/"));
+                            if ep_thumb.starts_with("/api/v1/images/") && !cur_is_cached {
+                                entry.1 = Some(ep_thumb.clone());
+                            } else if entry.1.is_none() && !ep_thumb.trim().is_empty() {
+                                entry.1 = Some(ep_thumb.clone());
+                            }
+                        }
                         entry.2 += 1;
                         if let Some(sn) = ep.season_number {
                             entry.3.insert(sn);
@@ -1138,13 +1175,10 @@ pub async fn fetch_cleanup_items_internal(
 
                                     let norm_ss = normalize_for_match(ss_title);
                                     if let Some((last_watched, thumb_url, watched_count, watched_seasons)) = show_map.get(&norm_ss) {
-                                        let poster_url = ss.get("images")
-                                            .and_then(|imgs| imgs.as_array())
-                                            .and_then(|arr| arr.iter().find(|img| img.get("coverType").and_then(|c| c.as_str()) == Some("poster")))
-                                            .and_then(|p| p.get("remoteUrl").or_else(|| p.get("url")))
-                                            .and_then(|u| u.as_str())
-                                            .map(|s| s.to_string())
-                                            .or_else(|| thumb_url.clone());
+                                        let poster_url = resolve_cleanup_poster_url(
+                                            thumb_url.as_deref(),
+                                            ss.get("images"),
+                                        );
 
                                         let mut seasons_info = Vec::new();
                                         if let Some(seasons_arr) = ss.get("seasons").and_then(|s| s.as_array()) {

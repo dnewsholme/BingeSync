@@ -5617,6 +5617,163 @@ async fn test_library_cleanup_endpoint() {
     assert_eq!(second["service_id"], 101);
     assert_eq!(second["size_formatted"], "10.0 GB");
     assert_eq!(second["has_file"], true);
+    assert_eq!(second["poster_url"], "https://image.tmdb.org/t/p/w500/inception.jpg");
+}
+
+#[tokio::test]
+async fn test_library_cleanup_poster_resolution_prefers_local_cache() {
+    let (app, pool, config) = setup_test_app().await;
+
+    let mock_radarr = axum::Router::new().route(
+        "/api/v3/movie",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!([
+                {
+                    "id": 301,
+                    "title": "Cached Movie",
+                    "year": 2024,
+                    "sizeOnDisk": 1000i64,
+                    "hasFile": true,
+                    "monitored": true,
+                    "images": [
+                        {
+                            "coverType": "poster",
+                            "url": "/radarr/MediaCover/301/poster.jpg",
+                            "remoteUrl": "https://image.tmdb.org/t/p/original/external.jpg"
+                        }
+                    ]
+                },
+                {
+                    "id": 302,
+                    "title": "Relative Only Movie",
+                    "year": 2023,
+                    "sizeOnDisk": 1000i64,
+                    "hasFile": true,
+                    "monitored": true,
+                    "images": [
+                        {
+                            "coverType": "poster",
+                            "url": "/radarr/MediaCover/302/poster.jpg"
+                        }
+                    ]
+                },
+                {
+                    "id": 303,
+                    "title": "Remote Fallback Movie",
+                    "year": 2022,
+                    "sizeOnDisk": 1000i64,
+                    "hasFile": true,
+                    "monitored": true,
+                    "images": [
+                        {
+                            "coverType": "poster",
+                            "url": "/radarr/MediaCover/303/poster.jpg",
+                            "remoteUrl": "https://image.tmdb.org/t/p/w500/fallback.jpg"
+                        }
+                    ]
+                }
+            ]))
+        }),
+    );
+    let r_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(r_listener, mock_radarr).await.unwrap() });
+
+    let mock_sonarr = axum::Router::new().route(
+        "/api/v3/series",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!([
+                {
+                    "id": 401,
+                    "title": "Cached Show",
+                    "year": 2024,
+                    "monitored": true,
+                    "statistics": { "sizeOnDisk": 2000i64, "episodeFileCount": 4, "totalEpisodeCount": 4 },
+                    "images": [
+                        {
+                            "coverType": "poster",
+                            "url": "/sonarr/MediaCover/401/poster.jpg",
+                            "remoteUrl": "https://artworks.thetvdb.com/banners/posters/401.jpg"
+                        }
+                    ],
+                    "seasons": []
+                },
+                {
+                    "id": 402,
+                    "title": "Relative Only Show",
+                    "year": 2023,
+                    "monitored": true,
+                    "statistics": { "sizeOnDisk": 2000i64, "episodeFileCount": 2, "totalEpisodeCount": 2 },
+                    "images": [
+                        {
+                            "coverType": "poster",
+                            "url": "/sonarr/MediaCover/402/poster.jpg"
+                        }
+                    ],
+                    "seasons": []
+                }
+            ]))
+        }),
+    );
+    let s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s_addr = s_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(s_listener, mock_sonarr).await.unwrap() });
+
+    let user_id = "user_cleanup_posters";
+    let token = create_jwt(user_id, "cleanup_posters@test.local", &config.jwt_secret).unwrap();
+    sqlx::query("INSERT INTO users (id, email, display_name, webhook_token, role) VALUES (?, ?, ?, ?, 'user')")
+        .bind(user_id)
+        .bind("cleanup_posters@test.local")
+        .bind("Cleanup Posters User")
+        .bind("wh_cleanup_posters")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    bingesync::api::user_settings::set_user_setting(&pool, user_id, "radarr_url", &format!("http://{}", r_addr)).await.unwrap();
+    bingesync::api::user_settings::set_user_setting(&pool, user_id, "radarr_api_key", "k").await.unwrap();
+    bingesync::api::user_settings::set_user_setting(&pool, user_id, "sonarr_url", &format!("http://{}", s_addr)).await.unwrap();
+    bingesync::api::user_settings::set_user_setting(&pool, user_id, "sonarr_api_key", "k").await.unwrap();
+
+    sqlx::query("INSERT INTO scrobbles (id, user_id, title, media_type, year, thumb_url, watched_at) VALUES ('cp1', ?, 'Cached Movie', 'movie', 2024, '/api/v1/images/movie_cached.jpg', datetime('now', '-1 day'))")
+        .bind(user_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO scrobbles (id, user_id, title, media_type, year, thumb_url, watched_at) VALUES ('cp2', ?, 'Relative Only Movie', 'movie', 2023, NULL, datetime('now', '-2 days'))")
+        .bind(user_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO scrobbles (id, user_id, title, media_type, year, thumb_url, watched_at) VALUES ('cp3', ?, 'Remote Fallback Movie', 'movie', 2022, NULL, datetime('now', '-3 days'))")
+        .bind(user_id).execute(&pool).await.unwrap();
+    // Newer episode has NULL thumb, older episode has cached thumb -> should pick cached thumb
+    sqlx::query("INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, thumb_url, watched_at) VALUES ('cp4', ?, 'Ep 2', 'episode', 'Cached Show', 1, 2, NULL, datetime('now', '-1 hour'))")
+        .bind(user_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, thumb_url, watched_at) VALUES ('cp5', ?, 'Ep 1', 'episode', 'Cached Show', 1, 1, '/api/v1/images/show_cached.jpg', datetime('now', '-2 hours'))")
+        .bind(user_id).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO scrobbles (id, user_id, title, media_type, grandparent_title, season_number, episode_number, thumb_url, watched_at) VALUES ('cp6', ?, 'Ep 1', 'episode', 'Relative Only Show', 1, 1, NULL, datetime('now', '-4 days'))")
+        .bind(user_id).execute(&pool).await.unwrap();
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/integrations/cleanup")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let items = json["items"].as_array().unwrap();
+
+    let poster_of = |title: &str| {
+        items
+            .iter()
+            .find(|it| it["title"] == title)
+            .unwrap()["poster_url"]
+            .clone()
+    };
+
+    assert_eq!(poster_of("Cached Movie"), "/api/v1/images/movie_cached.jpg");
+    assert!(poster_of("Relative Only Movie").is_null());
+    assert_eq!(poster_of("Remote Fallback Movie"), "https://image.tmdb.org/t/p/w500/fallback.jpg");
+    assert_eq!(poster_of("Cached Show"), "/api/v1/images/show_cached.jpg");
+    assert!(poster_of("Relative Only Show").is_null());
 }
 
 #[tokio::test]
