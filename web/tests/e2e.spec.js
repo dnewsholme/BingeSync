@@ -2491,6 +2491,7 @@ with zipfile.ZipFile('${tempZipPath}', 'w') as z:
         body: JSON.stringify({
           needs_setup: true,
           completed: false,
+          dev_login_enabled: true,
           app_url: 'http://127.0.0.1:8080',
           redirect_url: 'http://127.0.0.1:8080/api/v1/auth/callback',
           backchannel_logout_url: 'http://127.0.0.1:8080/api/v1/auth/backchannel-logout',
