@@ -2483,6 +2483,21 @@ with zipfile.ZipFile('${tempZipPath}', 'w') as z:
   });
 
   test('first-run setup wizard: step navigation, copyable redirect URIs, test connection, and review summary', async ({ page }) => {
+    // Earlier tests in this shard already created users, so mock first-run setup status
+    await page.route('**/api/v1/setup/status', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          needs_setup: true,
+          completed: false,
+          app_url: 'http://127.0.0.1:8080',
+          redirect_url: 'http://127.0.0.1:8080/api/v1/auth/callback',
+          backchannel_logout_url: 'http://127.0.0.1:8080/api/v1/auth/backchannel-logout',
+        }),
+      });
+    });
+
     // 1. Visit app with ?setup=true to prevent init() from racing and hiding setup state
     await page.goto('/?setup=true');
 
