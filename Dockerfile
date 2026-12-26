@@ -32,17 +32,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install latest SQLite 3.5.x (3.54.1) with full feature support
 ARG SQLITE_SHA256=926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
+WORKDIR /tmp/sqlite-src
 RUN curl -fsSL -o /tmp/sqlite.tar.gz https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz \
     && echo "${SQLITE_SHA256}  /tmp/sqlite.tar.gz" | sha256sum -c - \
-    && tar -xz -f /tmp/sqlite.tar.gz -C /tmp \
+    && tar -xz --strip-components=1 -f /tmp/sqlite.tar.gz -C /tmp/sqlite-src \
     && rm -f /tmp/sqlite.tar.gz \
-    && cd /tmp/sqlite-autoconf-3540100 \
     && CFLAGS="-DSQLITE_ENABLE_COLUMN_METADATA=1 -DSQLITE_ENABLE_UNLOCK_NOTIFY=1 -DSQLITE_ENABLE_FTS5=1 -DSQLITE_ENABLE_RTREE=1 -DSQLITE_ENABLE_DBSTAT_VTAB=1" ./configure --prefix=/usr --disable-static \
     && make -j$(nproc) \
     && make install \
     && ldconfig \
-    && cd /app \
-    && rm -rf /tmp/sqlite-autoconf-3540100
+    && rm -rf /tmp/sqlite-src/*
+WORKDIR /app
 
 # ==========================================
 # Stage 2: Build Rust Backend Binary
