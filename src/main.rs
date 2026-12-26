@@ -93,12 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metadata_backfill_notify: Arc::new(tokio::sync::Notify::new()),
         version_check_notify: Arc::new(tokio::sync::Notify::new()),
         library_audit_notify: Arc::new(tokio::sync::Notify::new()),
-        http_client: reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .danger_accept_invalid_certs(true)
-            .pool_max_idle_per_host(10)
-            .build()
-            .unwrap_or_default(),
+        http_client: bingesync::api::ssrf::build_integration_http_client(
+            std::time::Duration::from_secs(15),
+        ),
     };
 
     // 7. Spawn database schema migrations in background task
@@ -146,6 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // 9. Router assembly
+    let root_probe_state = state.clone();
     let app = create_api_router(state)
         .fallback(assets::static_handler);
 
@@ -156,26 +154,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(base_path = %base, "Configuring reverse proxy subpath mount with trailing slash redirect");
         axum::Router::new()
             .route(
+                "/healthz",
+                axum::routing::get({
+                    let s = root_probe_state.clone();
+                    move || bingesync::api::healthz_handler(axum::extract::State(s.clone()))
+                }),
+            )
+            .route(
+                "/livez",
+                axum::routing::get(bingesync::api::livez_handler),
+            )
+            .route(
+                "/readyz",
+                axum::routing::get({
+                    let s = root_probe_state.clone();
+                    move || bingesync::api::readyz_handler(axum::extract::State(s.clone()))
+                }),
+            )
+            .route(
+                "/",
+                axum::routing::get({
+                    let redirect_target = redirect_target.clone();
+                    move || async move { axum::response::Redirect::permanent(&redirect_target) }
+                }),
+            )
+            .route(
                 &base,
                 axum::routing::get({
                     let redirect_target = redirect_target.clone();
                     move || async move { axum::response::Redirect::permanent(&redirect_target) }
                 }),
             )
-            .nest(&base, app.clone())
-            .merge(app)
+            .nest(&base, app)
     } else {
         app
-    }
-    .layer(tower_http::compression::CompressionLayer::new())
-    .layer(axum::middleware::from_fn(bingesync::api::security_headers_middleware));
+    };
 
-    // 7. Start server
+    // 10. Start server
     let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("BingeSync server running on http://{}", bind_addr);
 
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

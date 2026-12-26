@@ -436,7 +436,7 @@ pub async fn get_admin_settings_handler(
             && !tvdb_api_key.as_deref().unwrap_or("").is_empty(),
         tvdb_api_key_masked: tvdb_api_key.as_deref().map(mask_api_key),
         tvdb_api_key: None,
-        tvdb_pin,
+        tvdb_pin: tvdb_pin.as_deref().map(mask_api_key),
         tvdb_base_url,
 
         tmdb_api_key_configured: tmdb_api_key.is_some()
@@ -521,11 +521,22 @@ pub async fn update_admin_settings_handler(
         }
     }
     if let Some(ref val) = payload.tvdb_pin {
-        let _ = set_db_setting(&state.pool, "tvdb_pin", val.trim()).await;
-        metadata_updated = true;
+        if !val.trim().is_empty() && !val.contains('•') {
+            let _ = set_db_setting(&state.pool, "tvdb_pin", val.trim()).await;
+            metadata_updated = true;
+        }
     }
     if let Some(ref val) = payload.tvdb_base_url {
-        let _ = set_db_setting(&state.pool, "tvdb_base_url", val.trim()).await;
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            crate::api::ssrf::validate_integration_url(trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid TVDB base URL: {}", e) })),
+                )
+            })?;
+        }
+        let _ = set_db_setting(&state.pool, "tvdb_base_url", trimmed).await;
         metadata_updated = true;
     }
 
@@ -536,7 +547,16 @@ pub async fn update_admin_settings_handler(
         }
     }
     if let Some(ref val) = payload.tmdb_base_url {
-        let _ = set_db_setting(&state.pool, "tmdb_base_url", val.trim()).await;
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            crate::api::ssrf::validate_integration_url(trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid TMDB base URL: {}", e) })),
+                )
+            })?;
+        }
+        let _ = set_db_setting(&state.pool, "tmdb_base_url", trimmed).await;
         metadata_updated = true;
     }
 

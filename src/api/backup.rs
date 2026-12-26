@@ -215,7 +215,7 @@ pub async fn list_backups(state: &AppState) -> Result<BackupsListResponse, Strin
     backups.sort_by(|a, b| b.created_at.cmp(&a.created_at));
 
     Ok(BackupsListResponse {
-        backup_dir: backup_dir.to_string_lossy().to_string(),
+        backup_dir: String::new(),
         backups,
     })
 }
@@ -243,8 +243,17 @@ pub async fn restore_database_backup(state: &AppState, filename: &str) -> Result
     let backup_dir = resolve_backup_dir(&state.config);
     let backup_path = backup_dir.join(clean_name);
 
-    if !backup_path.is_file() {
-        return Err(format!("Backup file '{}' not found", clean_name));
+    let sym_meta = std::fs::symlink_metadata(&backup_path)
+        .map_err(|_| format!("Backup file '{}' not found", clean_name))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err("Invalid backup file".to_string());
+    }
+    let canonical_dir = std::fs::canonicalize(&backup_dir)
+        .map_err(|_| "Backup directory unavailable".to_string())?;
+    let canonical_target = std::fs::canonicalize(&backup_path)
+        .map_err(|_| format!("Backup file '{}' not found", clean_name))?;
+    if !canonical_target.starts_with(&canonical_dir) {
+        return Err("Invalid backup file path".to_string());
     }
 
     tracing::info!(
@@ -252,19 +261,16 @@ pub async fn restore_database_backup(state: &AppState, filename: &str) -> Result
         "Starting database restore process"
     );
 
-    // 1. Create a pre-restore safety backup before applying the restore
-    let safety_backup = create_database_backup(state, Some("pre_restore")).await;
-    match safety_backup {
-        Ok(item) => {
-            tracing::info!(safety_backup = %item.filename, "Safety pre-restore backup created successfully");
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to create pre-restore safety backup, continuing with restore");
-        }
-    }
+    // 1. Create a pre-restore safety backup before applying the restore; abort on failure
+    let safety_backup = create_database_backup(state, Some("pre_restore")).await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Aborting restore: failed to create pre-restore safety backup");
+            "Aborting restore: failed to create pre-restore safety backup".to_string()
+        })?;
+    tracing::info!(safety_backup = %safety_backup.filename, "Safety pre-restore backup created successfully");
 
     // 2. Perform transactional database restore via SQLite ATTACH on a dedicated connection
-    let backup_path_str = backup_path
+    let backup_path_str = canonical_target
         .to_str()
         .ok_or_else(|| "Invalid backup path encoding".to_string())?;
     let escaped_path = backup_path_str.replace('\'', "''");
@@ -273,15 +279,49 @@ pub async fn restore_database_backup(state: &AppState, filename: &str) -> Result
         .pool
         .acquire()
         .await
-        .map_err(|e| format!("Failed to acquire database connection: {}", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to acquire database connection for restore");
+            "Internal database error".to_string()
+        })?;
 
     let attach_sql = format!("ATTACH DATABASE '{}' AS backup_db", escaped_path);
     sqlx::query(sqlx::AssertSqlSafe(&*attach_sql))
         .execute(&mut *conn)
         .await
-        .map_err(|e| format!("Failed to attach backup database: {}", e))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to attach backup database");
+            "Failed to open backup database".to_string()
+        })?;
+
+    const ALLOWED_TABLES: &[&str] = &[
+        "users",
+        "scrobbles",
+        "active_sessions",
+        "user_settings",
+        "user_api_keys",
+        "oidc_states",
+        "plex_user_cache",
+        "system_settings",
+    ];
 
     let restore_result = async {
+        // Verify backup integrity and presence of users table BEFORE wiping main.*
+        let quick_check: String = sqlx::query_scalar("PRAGMA backup_db.quick_check")
+            .fetch_one(&mut *conn)
+            .await?;
+        if quick_check != "ok" {
+            return Err(sqlx::Error::Protocol("Backup database failed quick_check".to_string()));
+        }
+
+        let has_users_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM backup_db.sqlite_master WHERE type = 'table' AND name = 'users'"
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if has_users_table == 0 {
+            return Err(sqlx::Error::Protocol("Backup database missing required users table".to_string()));
+        }
+
         // Temporarily disable foreign keys during restore
         sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut *conn).await?;
 
@@ -289,16 +329,22 @@ pub async fn restore_database_backup(state: &AppState, filename: &str) -> Result
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
         let op_result: Result<(), sqlx::Error> = async {
-            // Discover all user tables present in the backup database
+            // Discover tables present in the backup database and strictly filter against allowlist
             #[derive(sqlx::FromRow)]
             struct TableRow {
                 name: String,
             }
-            let backup_tables: Vec<TableRow> = sqlx::query_as(
+            let raw_tables: Vec<TableRow> = sqlx::query_as(
                 "SELECT name FROM backup_db.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
             )
             .fetch_all(&mut *conn)
             .await?;
+
+            let backup_tables: Vec<String> = raw_tables
+                .into_iter()
+                .map(|t| t.name)
+                .filter(|name| ALLOWED_TABLES.contains(&name.as_str()))
+                .collect();
 
             // Clear existing tables in main database
             for table in [
@@ -311,40 +357,35 @@ pub async fn restore_database_backup(state: &AppState, filename: &str) -> Result
                 "system_settings",
                 "users",
             ] {
-                let delete_sql = format!("DELETE FROM main.{}", table);
+                let delete_sql = format!("DELETE FROM main.\"{}\"", table);
                 let _ = sqlx::query(sqlx::AssertSqlSafe(&*delete_sql)).execute(&mut *conn).await;
             }
 
-            for t in &backup_tables {
-                let delete_sql = format!("DELETE FROM main.\"{}\"", t.name);
-                let _ = sqlx::query(sqlx::AssertSqlSafe(&*delete_sql)).execute(&mut *conn).await;
-            }
-
-            // Copy records for each table that exists in the backup using INSERT OR REPLACE
-            for t in backup_tables {
-                let table = t.name;
-
+            // Copy records for each allowlisted table present in the backup using INSERT OR REPLACE
+            for table in backup_tables {
                 #[derive(sqlx::FromRow)]
                 struct ColInfo {
                     name: String,
                 }
 
-                let main_info_sql = format!("PRAGMA main.table_info({})", table);
+                let main_info_sql = format!("PRAGMA main.table_info(\"{}\")", table);
                 let main_cols: Vec<String> = sqlx::query_as::<_, ColInfo>(sqlx::AssertSqlSafe(&*main_info_sql))
                     .fetch_all(&mut *conn)
                     .await
                     .unwrap_or_default()
                     .into_iter()
                     .map(|c| c.name)
+                    .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
                     .collect();
 
-                let bkp_info_sql = format!("PRAGMA backup_db.table_info({})", table);
+                let bkp_info_sql = format!("PRAGMA backup_db.table_info(\"{}\")", table);
                 let bkp_cols: Vec<String> = sqlx::query_as::<_, ColInfo>(sqlx::AssertSqlSafe(&*bkp_info_sql))
                     .fetch_all(&mut *conn)
                     .await
                     .unwrap_or_default()
                     .into_iter()
                     .map(|c| c.name)
+                    .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
                     .collect();
 
                 let common_cols: Vec<String> = main_cols
@@ -376,26 +417,24 @@ pub async fn restore_database_backup(state: &AppState, filename: &str) -> Result
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
         }
 
-        // Re-enable foreign keys
-        sqlx::query("PRAGMA foreign_keys = ON").execute(&mut *conn).await?;
-
         op_result
     }
     .await;
 
-    // Detach backup database
+    // ALWAYS re-enable foreign keys and detach backup database unconditionally before releasing conn
+    let _ = sqlx::query("PRAGMA foreign_keys = ON").execute(&mut *conn).await;
     let _ = sqlx::query("DETACH DATABASE backup_db").execute(&mut *conn).await;
     drop(conn);
 
     restore_result.map_err(|e| {
-        tracing::warn!(error = %e, "Failed to restore database from backup");
-        format!("Failed to restore database: {}", e)
+        tracing::error!(error = %e, "Failed to restore database from backup");
+        "Failed to restore database from backup".to_string()
     })?;
 
     // Re-run embedded migrations to ensure complete schema compliance
     crate::db::migrations::run_migrations(&state.pool).await.map_err(|e| {
-        tracing::warn!(error = %e, "Failed to run migrations after restore");
-        format!("Failed to run migrations after restore: {}", e)
+        tracing::error!(error = %e, "Failed to run migrations after restore");
+        "Failed to run migrations after restore".to_string()
     })?;
 
     tracing::info!(filename = %clean_name, "Database restored successfully from backup");
@@ -569,17 +608,45 @@ pub async fn delete_admin_backup_handler(
     let backup_dir = resolve_backup_dir(&state.config);
     let target = backup_dir.join(clean_name);
 
-    if !target.is_file() {
+    let sym_meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Backup file '{}' not found", clean_name) })),
+            ));
+        }
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
         return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid backup file" })),
+        ));
+    }
+    let canonical_dir = std::fs::canonicalize(&backup_dir).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Backup directory unavailable" })),
+        )
+    })?;
+    let canonical_target = std::fs::canonicalize(&target).map_err(|_| {
+        (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("Backup file '{}' not found", clean_name) })),
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_dir) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid backup file path" })),
         ));
     }
 
-    if let Err(e) = std::fs::remove_file(&target) {
+    if let Err(e) = std::fs::remove_file(&canonical_target) {
+        tracing::error!(error = %e, filename = %clean_name, "Failed to delete backup file");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Failed to delete backup file: {}", e) })),
+            Json(serde_json::json!({ "error": "Failed to delete backup file" })),
         ));
     }
 

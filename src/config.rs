@@ -1,6 +1,6 @@
 use std::env;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub host: String,
     pub port: u16,
@@ -25,6 +25,38 @@ pub struct Config {
     pub tmdb_base_url: String,
     pub scrobble_threshold_percent: i64,
     pub backup_dir: String,
+    pub trusted_proxies: Vec<String>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database_url", &self.database_url)
+            .field("app_url", &self.app_url)
+            .field("jwt_secret", &"[REDACTED]")
+            .field("oidc_enabled", &self.oidc_enabled)
+            .field("oidc_issuer_url", &self.oidc_issuer_url)
+            .field("oidc_client_id", &self.oidc_client_id)
+            .field("oidc_client_secret", &self.oidc_client_secret.as_ref().map(|_| "[REDACTED]"))
+            .field("oidc_redirect_url", &self.oidc_redirect_url)
+            .field("oidc_admin_group", &self.oidc_admin_group)
+            .field("oidc_user_group", &self.oidc_user_group)
+            .field("dev_login_enabled", &self.dev_login_enabled)
+            .field("base_path", &self.base_path)
+            .field("image_cache_dir", &self.image_cache_dir)
+            .field("tvdb_api_key", &self.tvdb_api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("tvdb_pin", &self.tvdb_pin.as_ref().map(|_| "[REDACTED]"))
+            .field("tvdb_base_url", &self.tvdb_base_url)
+            .field("metadata_source", &self.metadata_source)
+            .field("tmdb_api_key", &self.tmdb_api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("tmdb_base_url", &self.tmdb_base_url)
+            .field("scrobble_threshold_percent", &self.scrobble_threshold_percent)
+            .field("backup_dir", &self.backup_dir)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .finish()
+    }
 }
 
 impl Config {
@@ -70,7 +102,13 @@ impl Config {
         };
 
         let jwt_secret = match env::var("JWT_SECRET") {
-            Ok(s) if !s.trim().is_empty() && s != "bingesync-super-secret-key-change-in-production-123456789" => s,
+            Ok(s)
+                if s.len() >= 32
+                    && !s.trim().is_empty()
+                    && s != "bingesync-super-secret-key-change-in-production-123456789" =>
+            {
+                s
+            }
             _ => {
                 use rand::RngCore;
                 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -78,7 +116,7 @@ impl Config {
                 let mut random_bytes = [0u8; 32];
                 rand::thread_rng().fill_bytes(&mut random_bytes);
                 let generated = URL_SAFE_NO_PAD.encode(random_bytes);
-                tracing::warn!("JWT_SECRET environment variable is not configured or uses an insecure default! Generated an ephemeral secret for this session. Please set a secure JWT_SECRET in production to persist user sessions across restarts.");
+                tracing::warn!("JWT_SECRET environment variable is not configured, shorter than 32 bytes, or uses an insecure default! Generated an ephemeral secret for this session. Please set a secure JWT_SECRET (>= 32 bytes) in production to persist user sessions across restarts.");
                 generated
             }
         };
@@ -105,10 +143,10 @@ impl Config {
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or_else(|_| oidc_issuer_url.is_some() && oidc_client_id.is_some());
 
-        // Dev login is enabled if explicitly true, or automatically when OIDC is not enabled
+        // Dev login is disabled by default; requires explicit DEV_LOGIN_ENABLED=true opt-in
         let dev_login_enabled = env::var("DEV_LOGIN_ENABLED")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(!oidc_enabled);
+            .unwrap_or(false);
 
         let tvdb_api_key = env::var("TVDB_API_KEY").ok().filter(|s| !s.trim().is_empty());
         let tvdb_pin = env::var("TVDB_PIN").ok().filter(|s| !s.trim().is_empty());
@@ -146,6 +184,13 @@ impl Config {
 
         let backup_dir = env::var("BACKUP_DIR").unwrap_or_else(|_| "/backup".to_string());
 
+        let trusted_proxies: Vec<String> = env::var("TRUSTED_PROXIES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
         Self {
             host,
             port,
@@ -170,6 +215,7 @@ impl Config {
             tmdb_base_url,
             scrobble_threshold_percent,
             backup_dir,
+            trusted_proxies,
         }
     }
 }

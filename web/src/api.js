@@ -10,11 +10,12 @@ export const API_BASE = getApiBase();
 
 async function request(endpoint, options = {}) {
   const config = {
+    ...options,
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
       ...options.headers,
     },
-    ...options,
   };
 
   const response = await fetch(`${API_BASE}${endpoint}`, config);
@@ -240,13 +241,11 @@ export const api = {
       body: typeof payload === 'string' ? payload : JSON.stringify(payload),
     });
   },
-  getTautulliUsers: (url, apiKey) => {
-    const params = new URLSearchParams();
-    if (url) params.append('url', url);
-    if (apiKey) params.append('api_key', apiKey);
-    const qs = params.toString();
-    return request(`/import/tautulli/users${qs ? '?' + qs : ''}`);
-  },
+  getTautulliUsers: (url, apiKey) =>
+    request('/import/tautulli/users', {
+      method: 'POST',
+      body: JSON.stringify({ url: url || '', api_key: apiKey || '' }),
+    }),
   importTautulli: (payload) => {
     if (payload instanceof FormData) {
       return request('/import/tautulli', {
@@ -349,10 +348,7 @@ export const api = {
   deleteBackup: (filename) =>
     request(`/admin/backups/${encodeURIComponent(filename)}`, { method: 'DELETE' }),
   downloadUserData: async () => {
-    const token = localStorage.getItem('bingesync_token');
-    const headers = {};
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch('./api/v1/user/export', { headers });
+    const res = await fetch('./api/v1/user/export');
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
     const blob = await res.blob();
     const disposition = res.headers.get('content-disposition');

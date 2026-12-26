@@ -31,7 +31,6 @@ pub async fn list_users(
             u.display_name,
             u.role,
             u.preferred_username,
-            u.webhook_token,
             u.avatar_url,
             u.created_at,
             u.updated_at,
@@ -44,7 +43,13 @@ pub async fn list_users(
     )
     .fetch_all(&state.pool)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    .map_err(|e| {
+        tracing::error!(error = %e, "Database error listing users");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Internal database error" })),
+        )
+    })?;
 
     Ok(Json(users))
 }
@@ -75,39 +80,58 @@ pub async fn delete_user(
         .bind(&target_id)
         .fetch_optional(&state.pool)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?
+        .map_err(|e| {
+            tracing::error!(error = %e, "Database error fetching target user");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+        })?
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "User not found" }))))?;
 
     // 4. Delete user and ALL associated data inside a transaction
-    let mut tx = state.pool.begin().await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    let mut tx = state.pool.begin().await.map_err(|e| {
+        tracing::error!(error = %e, "Database error starting delete user transaction");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+    })?;
 
     sqlx::query("DELETE FROM active_sessions WHERE user_id = ?")
         .bind(&target_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Database error deleting active_sessions");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+        })?;
 
     sqlx::query("DELETE FROM scrobbles WHERE user_id = ?")
         .bind(&target_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Database error deleting scrobbles");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+        })?;
 
     sqlx::query("DELETE FROM user_api_keys WHERE user_id = ?")
         .bind(&target_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Database error deleting user_api_keys");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+        })?;
 
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(&target_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+        .map_err(|e| {
+            tracing::error!(error = %e, "Database error deleting user");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+        })?;
 
-    tx.commit().await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))))?;
+    tx.commit().await.map_err(|e| {
+        tracing::error!(error = %e, "Database error committing delete user transaction");
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "Internal database error" })))
+    })?;
 
     tracing::info!(
         admin_id = %auth.user_id,

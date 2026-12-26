@@ -127,7 +127,8 @@ pub fn dispatch_notification(
             .unwrap_or_else(|| "auto".to_string());
 
         if let Err(e) = send_notification(&webhook_url, &webhook_type, &data).await {
-            tracing::warn!(error = %e, url = %webhook_url, "Failed to send outbound webhook notification");
+            let safe_url = crate::api::ssrf::redact_url_secrets(&webhook_url);
+            tracing::warn!(error = %e, url = %safe_url, "Failed to send outbound webhook notification");
         }
     });
 }
@@ -144,11 +145,7 @@ static OUTBOUND_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLo
 
 fn get_outbound_client() -> &'static reqwest::Client {
     OUTBOUND_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .pool_max_idle_per_host(10)
-            .build()
-            .unwrap_or_default()
+        crate::api::ssrf::build_integration_http_client(std::time::Duration::from_secs(10))
     })
 }
 
@@ -158,6 +155,8 @@ pub async fn send_notification(
     wh_type: &str,
     data: &NotificationData,
 ) -> Result<(), String> {
+    let safe_url = crate::api::ssrf::validate_integration_url(url)?;
+    let url = safe_url.as_str();
     let client = get_outbound_client();
 
     let is_episode = data.media_type.eq_ignore_ascii_case("episode");
@@ -245,11 +244,10 @@ pub async fn send_notification(
                 "embeds": [embed]
             });
 
-            let resp = client.post(url).json(&body).send().await.map_err(|e| e.to_string())?;
+            let resp = client.post(url).json(&body).send().await.map_err(|e| e.without_url().to_string())?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = resp.text().await.unwrap_or_default();
-                return Err(format!("Discord webhook failed (HTTP {}): {}", status, err_text));
+                return Err(format!("Discord webhook failed (HTTP {})", status));
             }
         }
         "telegram" => {
@@ -258,11 +256,10 @@ pub async fn send_notification(
                 "text": text,
                 "parse_mode": "Markdown"
             });
-            let resp = client.post(url).json(&body).send().await.map_err(|e| e.to_string())?;
+            let resp = client.post(url).json(&body).send().await.map_err(|e| e.without_url().to_string())?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = resp.text().await.unwrap_or_default();
-                return Err(format!("Telegram webhook failed (HTTP {}): {}", status, err_text));
+                return Err(format!("Telegram webhook failed (HTTP {})", status));
             }
         }
         "ntfy" => {
@@ -277,11 +274,10 @@ pub async fn send_notification(
                 }
             }
 
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = resp.text().await.unwrap_or_default();
-                return Err(format!("ntfy notification failed (HTTP {}): {}", status, err_text));
+                return Err(format!("ntfy notification failed (HTTP {})", status));
             }
         }
         "gotify" => {
@@ -290,11 +286,10 @@ pub async fn send_notification(
                 "message": details,
                 "priority": 5
             });
-            let resp = client.post(url).json(&body).send().await.map_err(|e| e.to_string())?;
+            let resp = client.post(url).json(&body).send().await.map_err(|e| e.without_url().to_string())?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = resp.text().await.unwrap_or_default();
-                return Err(format!("Gotify notification failed (HTTP {}): {}", status, err_text));
+                return Err(format!("Gotify notification failed (HTTP {})", status));
             }
         }
         _ => {
@@ -320,11 +315,10 @@ pub async fn send_notification(
                 "thumbnail_url": data.thumb_url,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             });
-            let resp = client.post(url).json(&body).send().await.map_err(|e| e.to_string())?;
+            let resp = client.post(url).json(&body).send().await.map_err(|e| e.without_url().to_string())?;
             let status = resp.status();
             if !status.is_success() {
-                let err_text = resp.text().await.unwrap_or_default();
-                return Err(format!("Generic webhook failed (HTTP {}): {}", status, err_text));
+                return Err(format!("Generic webhook failed (HTTP {})", status));
             }
         }
     }

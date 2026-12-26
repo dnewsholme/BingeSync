@@ -889,9 +889,10 @@ pub async fn get_now_playing(
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| {
+        tracing::error!(error = %e, "Database error fetching now playing session");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error: {}", e) })),
+            Json(serde_json::json!({ "error": "Internal database error" })),
         )
     })?;
 

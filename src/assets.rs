@@ -32,12 +32,11 @@ pub async fn static_handler(uri: Uri) -> Response {
                 .header("Cross-Origin-Opener-Policy", "same-origin")
                 .header(
                     "Content-Security-Policy",
-                    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self' https://api.github.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self';"
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self' https://api.github.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self';"
                 );
 
             if file_path == "sw.js" || file_path.ends_with("/sw.js") {
                 builder = builder
-                    .header("Service-Worker-Allowed", "/")
                     .header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate");
             } else if file_path.starts_with("assets/") {
                 // Vite content-hashed assets can be cached immutably for 1 year
@@ -68,7 +67,7 @@ pub async fn static_handler(uri: Uri) -> Response {
                     .header("Cross-Origin-Opener-Policy", "same-origin")
                     .header(
                         "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self' https://api.github.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self';"
+                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self' https://api.github.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self';"
                     )
                     .body(Body::from(content.data.into_owned()))
                     .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Error").into_response())

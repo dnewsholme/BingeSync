@@ -16,13 +16,16 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Run Tests & Coverage
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -53,9 +56,12 @@ jobs:
 
       - name: Generate and publish coverage badge
         if: always() && hashFiles('coverage/summary.txt') != ''
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           python3 scripts/generate-coverage-badge.py coverage/summary.txt docs
-          if [ "${{ github.event_name }}" = "push" ] && { [ "${{ github.ref_name }}" = "main" ] || [ "${{ github.ref_name }}" = "master" ]; }; then
+          if [ "${EVENT_NAME}" = "push" ] && { [ "${REF_NAME}" = "main" ] || [ "${REF_NAME}" = "master" ]; }; then
             bash scripts/publish-badges.sh \
               "chore: update coverage badge [skip ci]" \
               docs/coverage.svg docs/coverage.json
@@ -63,7 +69,7 @@ jobs:
 
       - name: Upload coverage artifacts
         if: always() && hashFiles('coverage/lcov.info') != ''
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: coverage-report
           path: coverage/
@@ -73,6 +79,9 @@ jobs:
         if: github.event_name == 'pull_request' && hashFiles('coverage/summary.txt') != ''
         env:
           FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           SUMMARY_TAIL=$(tail -n 5 coverage/summary.txt)
           BODY=$(python3 -c 'import json,sys; print(json.dumps({"body": "### 📊 Code Coverage Report\n\n```\n" + sys.stdin.read() + "\n```"}))' <<< "$SUMMARY_TAIL")
@@ -80,7 +89,7 @@ jobs:
             -H "Authorization: token ${FORGEJO_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "$BODY" \
-            "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" || true
+            "${SERVER_URL}/api/v1/repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" || true
 
   security:
     name: Security & SAST Scans
@@ -88,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -98,10 +107,15 @@ jobs:
           trap 'docker rm -f gitleaks-scan >/dev/null 2>&1 || true' EXIT
           docker rm -f gitleaks-scan >/dev/null 2>&1 || true
           docker create --name gitleaks-scan ghcr.io/gitleaks/gitleaks:latest \
-            detect --source /repo --config /repo/.gitleaks.toml --report-format json --report-path /tmp/gitleaks.json --exit-code 0 >/dev/null
+            detect --source /repo --config /repo/.gitleaks.toml --report-format json --report-path /tmp/gitleaks.json >/dev/null
           docker cp "${PWD}/." gitleaks-scan:/repo
-          docker start -a gitleaks-scan
-          docker cp gitleaks-scan:/tmp/gitleaks.json security-reports/gitleaks.json
+          GITLEAKS_EXIT=0
+          docker start -a gitleaks-scan || GITLEAKS_EXIT=$?
+          docker cp gitleaks-scan:/tmp/gitleaks.json security-reports/gitleaks.json 2>/dev/null || echo '[]' > security-reports/gitleaks.json
+          if [ "$GITLEAKS_EXIT" -ne 0 ]; then
+            echo "Gitleaks detected potential secrets (exit code ${GITLEAKS_EXIT})"
+            exit "$GITLEAKS_EXIT"
+          fi
 
       - name: Run Semgrep SAST scan
         run: |
@@ -137,10 +151,16 @@ jobs:
           docker cp cargo-audit-scan:/tmp/cargo-audit.json security-reports/cargo-audit.json 2>/dev/null || echo '{"vulnerabilities":{"list":[]}}' > security-reports/cargo-audit.json
 
       - name: Summarize security findings
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           python3 scripts/generate-security-report.py security-reports docs
           cat docs/security-report.md >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
             BODY=$(python3 - <<'PY'
           import json
           from pathlib import Path
@@ -153,24 +173,27 @@ jobs:
           PY
           )
             curl -fsSL -X POST \
-              -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
               -H "Content-Type: application/json" \
               -d "$BODY" \
-              "${{ github.server_url }}/api/v1/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments" || true
+              "${SERVER_URL}/api/v1/repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" || true
           fi
 
       - name: Upload security report artifacts
         if: always()
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: security-reports
           path: security-reports/
           retention-days: 14
 
       - name: Generate and publish security report and badge
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           python3 scripts/generate-security-report.py security-reports docs
-          if [ "${{ github.event_name }}" = "push" ] && { [ "${{ github.ref_name }}" = "main" ] || [ "${{ github.ref_name }}" = "master" ]; }; then
+          if [ "${EVENT_NAME}" = "push" ] && { [ "${REF_NAME}" = "main" ] || [ "${REF_NAME}" = "master" ]; }; then
             bash scripts/publish-badges.sh \
               "chore: update security report and badge [skip ci]" \
               docs/security.svg docs/security.json docs/security-report.md
@@ -183,7 +206,7 @@ jobs:
     if: github.event_name != 'pull_request'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # Full history required for GitVersion SemVer calculation
 
@@ -216,48 +239,57 @@ jobs:
 
       - name: Resolve Registry and Tag Metadata
         id: meta
+        env:
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           # Strip http:// or https:// from server_url to get the registry host
-          REGISTRY_HOST=$(echo "${{ github.server_url }}" | sed -e 's|^https\?://||')
+          REGISTRY_HOST=$(printf '%s' "${SERVER_URL}" | sed -e 's|^https\?://||')
 
           # Container image names in OCI registries must be strictly lowercase
-          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          REPO_LOWER=$(printf '%s' "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           IMAGE_BASE="${REGISTRY_HOST}/${REPO_LOWER}"
 
           echo "registry_host=${REGISTRY_HOST}" >> "$GITHUB_OUTPUT"
           echo "image_base=${IMAGE_BASE}" >> "$GITHUB_OUTPUT"
 
           # Commit SHA tag
-          SHA_SHORT=$(echo "${{ github.sha }}" | cut -c1-8)
+          SHA_SHORT=$(printf '%s' "${COMMIT_SHA}" | cut -c1-8)
           echo "tag_sha=${SHA_SHORT}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to Forgejo Package Registry
+        env:
+          REGISTRY_TOKEN: ${{ secrets.CONTAINER_TOKEN || secrets.GITHUB_TOKEN }}
+          REGISTRY_HOST: ${{ steps.meta.outputs.registry_host }}
+          REGISTRY_ACTOR: ${{ github.actor }}
         run: |
-          echo "${{ secrets.CONTAINER_TOKEN || secrets.GITHUB_TOKEN }}" | docker login "${{ steps.meta.outputs.registry_host }}" -u "${{ github.actor }}" --password-stdin
+          printf '%s\n' "${REGISTRY_TOKEN}" | docker login "${REGISTRY_HOST}" -u "${REGISTRY_ACTOR}" --password-stdin
 
       - name: Build Docker Image
+        env:
+          IMAGE_BASE: ${{ steps.meta.outputs.image_base }}
+          SEMVER: ${{ steps.gitversion.outputs.semver }}
+          SHA_TAG: ${{ steps.meta.outputs.tag_sha }}
         run: |
-          IMAGE_BASE="${{ steps.meta.outputs.image_base }}"
-          SEMVER="${{ steps.gitversion.outputs.semver }}"
-          SHA_TAG="${{ steps.meta.outputs.tag_sha }}"
-
           # Sanitize SemVer for Docker tag (replace '+' with '-')
-          DOCKER_SEMVER=$(echo "${SEMVER}" | tr '+' '-')
+          DOCKER_SEMVER=$(printf '%s' "${SEMVER}" | tr '+' '-')
 
-          BUILD_TAGS="-t ${IMAGE_BASE}:${DOCKER_SEMVER} -t ${IMAGE_BASE}:latest -t ${IMAGE_BASE}:${SHA_TAG}"
+          BUILD_TAGS=(-t "${IMAGE_BASE}:${DOCKER_SEMVER}" -t "${IMAGE_BASE}:latest" -t "${IMAGE_BASE}:${SHA_TAG}")
 
-          echo "Building version ${SEMVER} with tags: ${BUILD_TAGS}"
+          echo "Building version ${SEMVER} with tags: ${BUILD_TAGS[*]}"
           DOCKER_BUILDKIT=1 docker build \
             --build-arg "APP_VERSION=${SEMVER}" \
             -f Dockerfile \
-            ${BUILD_TAGS} .
+            "${BUILD_TAGS[@]}" .
 
       - name: Push Container to Forgejo Package Registry
+        env:
+          IMAGE_BASE: ${{ steps.meta.outputs.image_base }}
+          SEMVER: ${{ steps.gitversion.outputs.semver }}
+          SHA_TAG: ${{ steps.meta.outputs.tag_sha }}
         run: |
-          IMAGE_BASE="${{ steps.meta.outputs.image_base }}"
-          SEMVER="${{ steps.gitversion.outputs.semver }}"
-          SHA_TAG="${{ steps.meta.outputs.tag_sha }}"
-          DOCKER_SEMVER=$(echo "${SEMVER}" | tr '+' '-')
+          DOCKER_SEMVER=$(printf '%s' "${SEMVER}" | tr '+' '-')
 
           echo "Pushing ${IMAGE_BASE}:${DOCKER_SEMVER}"
           docker push "${IMAGE_BASE}:${DOCKER_SEMVER}"
@@ -270,8 +302,10 @@ jobs:
 
       - name: Tag Git Repository with Build Version
         if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          SEMVER: ${{ steps.gitversion.outputs.semver }}
+          REGISTRY_HOST: ${{ steps.meta.outputs.registry_host }}
         run: |
-          SEMVER="${{ steps.gitversion.outputs.semver }}"
           TAG_NAME="v${SEMVER}"
 
           if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
@@ -280,7 +314,7 @@ jobs:
           fi
 
           git config user.name "${GITHUB_ACTOR:-forgejo-actions}"
-          git config user.email "${GITHUB_ACTOR:-forgejo-actions}@users.noreply.${{ steps.meta.outputs.registry_host }}"
+          git config user.email "${GITHUB_ACTOR:-forgejo-actions}@users.noreply.${REGISTRY_HOST}"
           git tag -a "${TAG_NAME}" -m "Release ${TAG_NAME}"
           git push origin "refs/tags/${TAG_NAME}"
           echo "Created and pushed Git tag ${TAG_NAME}"

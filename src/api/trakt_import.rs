@@ -80,16 +80,28 @@ pub async fn import_trakt_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
+    const MAX_IMPORT_ITEMS: usize = 100_000;
+    const CHUNK_SIZE: usize = 500;
+
     let mut items = if is_zip_payload(&body_bytes)
         || content_type.contains("application/zip")
         || content_type.contains("application/x-zip-compressed")
     {
-        parse_trakt_zip(&body_bytes).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("Failed to parse Trakt ZIP archive: {}", e) })),
-            )
-        })?
+        let owned = body_bytes.to_vec();
+        tokio::task::spawn_blocking(move || parse_trakt_zip(&owned))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "Failed to execute ZIP parser" })),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Failed to parse Trakt ZIP archive: {}", e) })),
+                )
+            })?
     } else if content_type.starts_with("multipart/form-data") {
         parse_trakt_multipart(content_type, body_bytes).await.map_err(|e| {
             (
@@ -98,30 +110,40 @@ pub async fn import_trakt_handler(
             )
         })?
     } else {
-        let body_str = String::from_utf8(body_bytes.to_vec()).map_err(|e| {
+        let owned = body_bytes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let body_str = String::from_utf8(owned)
+                .map_err(|e| format!("Invalid UTF-8 payload: {}", e))?;
+            let trimmed = body_str.trim();
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                parse_trakt_json(trimmed).map_err(|e| format!("Failed to parse Trakt JSON: {}", e))
+            } else {
+                parse_trakt_csv(trimmed).map_err(|e| format!("Failed to parse Trakt CSV: {}", e))
+            }
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to execute import parser" })),
+            )
+        })?
+        .map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("Invalid UTF-8 payload: {}", e) })),
+                Json(serde_json::json!({ "error": e })),
             )
-        })?;
-
-        let trimmed = body_str.trim();
-        if trimmed.starts_with('[') || trimmed.starts_with('{') {
-            parse_trakt_json(trimmed).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("Failed to parse Trakt JSON: {}", e) })),
-                )
-            })?
-        } else {
-            parse_trakt_csv(trimmed).map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": format!("Failed to parse Trakt CSV: {}", e) })),
-                )
-            })?
-        }
+        })?
     };
+
+    if items.len() > MAX_IMPORT_ITEMS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Import exceeds maximum limit of {} items per request", MAX_IMPORT_ITEMS)
+            })),
+        ));
+    }
 
     if items.is_empty() {
         return Ok(Json(ImportSummary {
@@ -188,20 +210,21 @@ pub async fn import_trakt_handler(
         existing_map.insert(key, (rec.id, rec.user_rating, rec.duration_ms, rec.view_offset_ms));
     }
 
-    // Execute in a single atomic database transaction for lightning-fast batch insertion
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database transaction error: {}", e) })),
-        )
-    })?;
-
     let mut imported_count = 0;
     let mut updated_count = 0;
     let mut skipped_count = 0;
     let now = Utc::now().to_rfc3339();
 
-    for item in &items {
+    for chunk in items.chunks(CHUNK_SIZE) {
+        let mut tx = state.pool.begin().await.map_err(|e| {
+            tracing::error!(error = %e, "Database transaction error during Trakt import");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Internal database error" })),
+            )
+        })?;
+
+        for item in chunk {
         let key = if item.media_type == "episode" {
             format!(
                 "ep:{}:{}:{}:{}",
@@ -335,18 +358,20 @@ pub async fn import_trakt_handler(
                 tracing::error!(error = %e, title = %item.title, "Database error inserting Trakt scrobble during import");
                 return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("Failed to insert scrobble '{}': {}", item.title, e) })),
+                    Json(serde_json::json!({ "error": "Failed to insert scrobble during import" })),
                 ));
             }
         }
-    }
+        }
 
-    tx.commit().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Failed to commit import transaction: {}", e) })),
-        )
-    })?;
+        tx.commit().await.map_err(|e| {
+            tracing::error!(error = %e, "Failed to commit Trakt import chunk transaction");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Failed to commit import transaction" })),
+            )
+        })?;
+    }
 
     // Trigger background image cache and metadata enrichment workers
     if imported_count > 0 {
@@ -402,16 +427,24 @@ async fn parse_trakt_multipart(
                 .unwrap_or(false);
 
         if is_zip {
-            return parse_trakt_zip(&field_bytes);
+            let owned = field_bytes.to_vec();
+            return tokio::task::spawn_blocking(move || parse_trakt_zip(&owned))
+                .await
+                .map_err(|_| "Failed to execute ZIP parser".to_string())?;
         } else {
-            let text = String::from_utf8(field_bytes.to_vec())
-                .map_err(|e| format!("Invalid UTF-8 in uploaded file: {}", e))?;
-            let trimmed = text.trim();
-            if trimmed.starts_with('[') || trimmed.starts_with('{') {
-                return parse_trakt_json(trimmed);
-            } else {
-                return parse_trakt_csv(trimmed);
-            }
+            let owned = field_bytes.to_vec();
+            return tokio::task::spawn_blocking(move || {
+                let text = String::from_utf8(owned)
+                    .map_err(|e| format!("Invalid UTF-8 in uploaded file: {}", e))?;
+                let trimmed = text.trim();
+                if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                    parse_trakt_json(trimmed)
+                } else {
+                    parse_trakt_csv(trimmed)
+                }
+            })
+            .await
+            .map_err(|_| "Failed to execute import parser".to_string())?;
         }
     }
 
@@ -430,9 +463,14 @@ pub fn parse_trakt_zip(zip_bytes: &[u8]) -> Result<Vec<TraktWatchItem>, String> 
     let mut csv_files: Vec<(String, String)> = Vec::new();
     let mut other_json_files: Vec<(String, String)> = Vec::new();
 
+    const MAX_ZIP_ENTRIES: usize = 500;
     const MAX_FILE_DECOMPRESSED_BYTES: u64 = 25 * 1024 * 1024; // 25 MB per file
     const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 100 * 1024 * 1024; // 100 MB total archive
     let mut total_decompressed_bytes: usize = 0;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("ZIP archive contains too many entries (max {})", MAX_ZIP_ENTRIES));
+    }
 
     for i in 0..archive.len() {
         let mut file = match archive.by_index(i) {

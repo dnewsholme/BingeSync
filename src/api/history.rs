@@ -17,6 +17,34 @@ use crate::{
     },
 };
 
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+fn is_valid_numeric_id(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("tmdb-")
+        .or_else(|| raw.trim().strip_prefix("tvdb-"))
+        .unwrap_or(raw.trim());
+    let clean = trimmed
+        .strip_prefix("series-")
+        .or_else(|| trimmed.strip_prefix("movie-"))
+        .unwrap_or(trimmed)
+        .trim();
+    !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_valid_imdb_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    match trimmed.strip_prefix("tt") {
+        Some(rest) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct HistoryQuery {
     pub page: Option<i64>,
@@ -97,9 +125,9 @@ pub async fn list_history(
     }
 
     if !search_filter.is_empty() && !is_missing_metadata_keyword {
-        let pattern = format!("%{}%", search_filter);
-        count_sql.push_str(" AND (title LIKE ? OR grandparent_title LIKE ? OR overview LIKE ? OR tags LIKE ? OR notes LIKE ? OR source LIKE ? OR source_user LIKE ? OR imported_from LIKE ? OR player_name LIKE ? OR device_name LIKE ? OR studio LIKE ? OR imdb_id LIKE ?)");
-        data_sql.push_str(" AND (title LIKE ? OR grandparent_title LIKE ? OR overview LIKE ? OR tags LIKE ? OR notes LIKE ? OR source LIKE ? OR source_user LIKE ? OR imported_from LIKE ? OR player_name LIKE ? OR device_name LIKE ? OR studio LIKE ? OR imdb_id LIKE ?)");
+        let pattern = format!("%{}%", escape_like(search_filter));
+        count_sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR grandparent_title LIKE ? ESCAPE '\\' OR overview LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\' OR source_user LIKE ? ESCAPE '\\' OR imported_from LIKE ? ESCAPE '\\' OR player_name LIKE ? ESCAPE '\\' OR device_name LIKE ? ESCAPE '\\' OR studio LIKE ? ESCAPE '\\' OR imdb_id LIKE ? ESCAPE '\\')");
+        data_sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR grandparent_title LIKE ? ESCAPE '\\' OR overview LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\' OR source_user LIKE ? ESCAPE '\\' OR imported_from LIKE ? ESCAPE '\\' OR player_name LIKE ? ESCAPE '\\' OR device_name LIKE ? ESCAPE '\\' OR studio LIKE ? ESCAPE '\\' OR imdb_id LIKE ? ESCAPE '\\')");
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
@@ -115,42 +143,42 @@ pub async fn list_history(
     }
 
     if !date_filter.is_empty() {
-        let pattern = format!("{}%", date_filter);
-        count_sql.push_str(" AND (watched_at LIKE ? OR substr(watched_at, 1, 10) = ?)");
-        data_sql.push_str(" AND (watched_at LIKE ? OR substr(watched_at, 1, 10) = ?)");
+        let pattern = format!("{}%", escape_like(date_filter));
+        count_sql.push_str(" AND (watched_at LIKE ? ESCAPE '\\' OR substr(watched_at, 1, 10) = ?)");
+        data_sql.push_str(" AND (watched_at LIKE ? ESCAPE '\\' OR substr(watched_at, 1, 10) = ?)");
         bind_params.push(pattern);
         bind_params.push(date_filter.to_string());
     }
 
     if !genre_filter.is_empty() {
-        let pattern = format!("%{}%", genre_filter);
-        count_sql.push_str(" AND genres LIKE ?");
-        data_sql.push_str(" AND genres LIKE ?");
+        let pattern = format!("%{}%", escape_like(genre_filter));
+        count_sql.push_str(" AND genres LIKE ? ESCAPE '\\'");
+        data_sql.push_str(" AND genres LIKE ? ESCAPE '\\'");
         bind_params.push(pattern);
     }
 
     if !director_filter.is_empty() {
-        let pattern = format!("%{}%", director_filter);
-        count_sql.push_str(" AND (director LIKE ? OR directors LIKE ?)");
-        data_sql.push_str(" AND (director LIKE ? OR directors LIKE ?)");
+        let pattern = format!("%{}%", escape_like(director_filter));
+        count_sql.push_str(" AND (director LIKE ? ESCAPE '\\' OR directors LIKE ? ESCAPE '\\')");
+        data_sql.push_str(" AND (director LIKE ? ESCAPE '\\' OR directors LIKE ? ESCAPE '\\')");
         bind_params.push(pattern.clone());
         bind_params.push(pattern);
     }
 
     if !cinematographer_filter.is_empty() {
-        let pattern = format!("%{}%", cinematographer_filter);
-        count_sql.push_str(" AND cinematographer LIKE ?");
-        data_sql.push_str(" AND cinematographer LIKE ?");
+        let pattern = format!("%{}%", escape_like(cinematographer_filter));
+        count_sql.push_str(" AND cinematographer LIKE ? ESCAPE '\\'");
+        data_sql.push_str(" AND cinematographer LIKE ? ESCAPE '\\'");
         bind_params.push(pattern);
     }
 
     if !person_filter.is_empty() {
-        let pattern = format!("%{}%", person_filter);
+        let pattern = format!("%{}%", escape_like(person_filter));
         count_sql.push_str(
-            " AND (director LIKE ? OR directors LIKE ? OR cinematographer LIKE ? OR actors LIKE ?)",
+            " AND (director LIKE ? ESCAPE '\\' OR directors LIKE ? ESCAPE '\\' OR cinematographer LIKE ? ESCAPE '\\' OR actors LIKE ? ESCAPE '\\')",
         );
         data_sql.push_str(
-            " AND (director LIKE ? OR directors LIKE ? OR cinematographer LIKE ? OR actors LIKE ?)",
+            " AND (director LIKE ? ESCAPE '\\' OR directors LIKE ? ESCAPE '\\' OR cinematographer LIKE ? ESCAPE '\\' OR actors LIKE ? ESCAPE '\\')",
         );
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
@@ -159,9 +187,9 @@ pub async fn list_history(
     }
 
     if !tag_filter.is_empty() {
-        let pattern = format!("%{}%", tag_filter);
-        count_sql.push_str(" AND tags LIKE ?");
-        data_sql.push_str(" AND tags LIKE ?");
+        let pattern = format!("%{}%", escape_like(tag_filter));
+        count_sql.push_str(" AND tags LIKE ? ESCAPE '\\'");
+        data_sql.push_str(" AND tags LIKE ? ESCAPE '\\'");
         bind_params.push(pattern);
     }
 
@@ -213,9 +241,10 @@ pub async fn list_history(
         count_query = count_query.bind(p);
     }
     let total = count_query.fetch_one(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "Database count error in list_history");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database count error: {}", e) })),
+            Json(serde_json::json!({ "error": "Internal database error" })),
         )
     })?;
 
@@ -235,9 +264,10 @@ pub async fn list_history(
     }
 
     let items = fetch_query.fetch_all(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "Database fetch error in list_history");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database fetch error: {}", e) })),
+            Json(serde_json::json!({ "error": "Internal database error" })),
         )
     })?;
 
@@ -263,6 +293,42 @@ pub async fn create_scrobble(
     auth: AuthUser,
     Json(payload): Json<NewScrobbleRequest>,
 ) -> Result<(StatusCode, Json<Scrobble>), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref thumb) = payload.thumb_url {
+        let trimmed = thumb.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            crate::api::ssrf::validate_public_url(trimmed).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid thumbnail URL: {}", e) })),
+                )
+            })?;
+        }
+    }
+    if let Some(ref tid) = payload.tmdb_id {
+        if !tid.trim().is_empty() && !is_valid_numeric_id(tid) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid tmdb_id format: must be numeric" })),
+            ));
+        }
+    }
+    if let Some(ref tid) = payload.tvdb_id {
+        if !tid.trim().is_empty() && !is_valid_numeric_id(tid) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid tvdb_id format: must be numeric" })),
+            ));
+        }
+    }
+    if let Some(ref iid) = payload.imdb_id {
+        if !iid.trim().is_empty() && !is_valid_imdb_id(iid) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid imdb_id format: must match tt<digits>" })),
+            ));
+        }
+    }
+
     let scrobble_id = Uuid::new_v4().to_string();
     let watched_at = payload
         .watched_at
@@ -437,9 +503,10 @@ pub async fn create_scrobble(
     .execute(&state.pool)
     .await
     .map_err(|e| {
+        tracing::error!(error = %e, "Database error inserting scrobble");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error inserting scrobble: {}", e) })),
+            Json(serde_json::json!({ "error": "Internal database error" })),
         )
     })?;
 
@@ -450,9 +517,10 @@ pub async fn create_scrobble(
     .fetch_one(&state.pool)
     .await
     .map_err(|e| {
+        tracing::error!(error = %e, "Database error fetching created scrobble");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error fetching created scrobble: {}", e) })),
+            Json(serde_json::json!({ "error": "Internal database error" })),
         )
     })?;
 
@@ -526,9 +594,10 @@ pub async fn delete_scrobble(
         .execute(&state.pool)
         .await
         .map_err(|e| {
+            tracing::error!(error = %e, "Database error deleting scrobble");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Database error deleting scrobble: {}", e) })),
+                Json(serde_json::json!({ "error": "Internal database error" })),
             )
         })?;
 
@@ -1721,18 +1790,25 @@ pub async fn delete_by_date(
     Query(query): Query<DeleteDateQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let date_prefix = query.date.trim();
-    let pattern = format!("{}%", date_prefix);
+    if date_prefix.len() != 10
+        || chrono::NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").is_err()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid date format; expected YYYY-MM-DD" })),
+        ));
+    }
 
-    let res = sqlx::query("DELETE FROM scrobbles WHERE user_id = ? AND (substr(watched_at, 1, 10) = ? OR watched_at LIKE ?)")
+    let res = sqlx::query("DELETE FROM scrobbles WHERE user_id = ? AND substr(watched_at, 1, 10) = ?")
         .bind(&auth.user_id)
         .bind(date_prefix)
-        .bind(&pattern)
         .execute(&state.pool)
         .await
         .map_err(|e| {
+            tracing::error!(error = %e, "Database error deleting by date");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Database error deleting by date: {}", e) })),
+                Json(serde_json::json!({ "error": "Internal database error" })),
             )
         })?;
 
@@ -2356,7 +2432,7 @@ pub async fn refresh_scrobble_metadata(
                                 ELSE view_offset_ms
                             END,
                             metadata_updated_at = ?
-                        WHERE id = ? OR (grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))
+                        WHERE id = ? OR (user_id = ? AND ((grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))))
                         "#,
                     )
                     .bind(&meta.genres)
@@ -2372,6 +2448,7 @@ pub async fn refresh_scrobble_metadata(
                     .bind(meta.duration_ms)
                     .bind(&now_str)
                     .bind(&scrobble.id)
+                    .bind(&scrobble.user_id)
                     .bind(show_name)
                     .bind(show_name)
                     .execute(&state.pool)
@@ -2636,6 +2713,13 @@ pub async fn fix_match_handler(
         .trim()
         .to_string();
 
+    if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid match ID: must be strictly numeric" })),
+        ));
+    }
+
     if provider_choice == "auto" {
         if payload.tmdb_id.is_some() {
             provider_choice = "tmdb".to_string();
@@ -2690,20 +2774,22 @@ pub async fn fix_match_handler(
             .unwrap_or(&scrobble.title);
         if is_tmdb {
             let _ = sqlx::query(
-                "UPDATE scrobbles SET tmdb_id = ? WHERE id = ? OR (grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))"
+                "UPDATE scrobbles SET tmdb_id = ? WHERE id = ? OR (user_id = ? AND ((grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))))"
             )
             .bind(&clean_id)
             .bind(&scrobble.id)
+            .bind(&scrobble.user_id)
             .bind(show_name)
             .bind(show_name)
             .execute(&state.pool)
             .await;
         } else {
             let _ = sqlx::query(
-                "UPDATE scrobbles SET tvdb_id = ? WHERE id = ? OR (grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))"
+                "UPDATE scrobbles SET tvdb_id = ? WHERE id = ? OR (user_id = ? AND ((grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))))"
             )
             .bind(&clean_id)
             .bind(&scrobble.id)
+            .bind(&scrobble.user_id)
             .bind(show_name)
             .bind(show_name)
             .execute(&state.pool)
@@ -2852,7 +2938,7 @@ pub async fn fix_match_handler(
                         ELSE view_offset_ms
                     END,
                     metadata_updated_at = ?
-                WHERE id = ? OR (grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))
+                WHERE id = ? OR (user_id = ? AND ((grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))))
                 "#
             )
             .bind(&meta.genres)
@@ -2870,6 +2956,7 @@ pub async fn fix_match_handler(
             .bind(meta.duration_ms)
             .bind(&now_str)
             .bind(&scrobble.id)
+            .bind(&scrobble.user_id)
             .bind(show_name)
             .bind(show_name)
             .execute(&state.pool)

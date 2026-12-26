@@ -117,12 +117,12 @@ const state = {
 function getImdbUrl(item) {
   if (item.imdb_id) {
     const clean = String(item.imdb_id).trim();
-    if (clean) return `https://www.imdb.com/title/${clean}/`;
+    if (/^tt\d+$/.test(clean)) return `https://www.imdb.com/title/${encodeURIComponent(clean)}/`;
   }
   if (item.guid) {
     const match = item.guid.match(/(?:imdb:\/\/)?(tt\d+)/i);
-    if (match) {
-      return `https://www.imdb.com/title/${match[1]}/`;
+    if (match && /^tt\d+$/.test(match[1])) {
+      return `https://www.imdb.com/title/${encodeURIComponent(match[1])}/`;
     }
   }
   const query = item.media_type === 'episode' && item.grandparent_title
@@ -142,31 +142,31 @@ function getTvdbUrl(item) {
     const isMoviePrefix = /^movie-/i.test(raw);
     const isSeriesPrefix = /^series-/i.test(raw);
     const cleanId = raw.replace(/^(?:series|movie|tvdb|episode|ep)-/i, '').trim();
-    if (cleanId) {
-      const isNumeric = /^\d+$/.test(cleanId);
-      const isLikelySeriesId = isSeriesPrefix || (item.media_type === 'episode' && !isEpisodePrefix && isNumeric && parseInt(cleanId, 10) < 1000000);
+    if (/^\d+$/.test(cleanId)) {
+      const encodedId = encodeURIComponent(cleanId);
+      const isLikelySeriesId = isSeriesPrefix || (item.media_type === 'episode' && !isEpisodePrefix && parseInt(cleanId, 10) < 1000000);
       if (isLikelySeriesId) {
         if (slug) {
-          return `https://www.thetvdb.com/series/${slug}`;
+          return `https://www.thetvdb.com/series/${encodeURIComponent(slug)}`;
         }
-        return `https://thetvdb.com/dereferrer/series/${cleanId}`;
+        return `https://thetvdb.com/dereferrer/series/${encodedId}`;
       } else if (item.media_type === 'episode' || isEpisodePrefix) {
         if (slug) {
-          return `https://www.thetvdb.com/series/${slug}/episodes/${cleanId}`;
+          return `https://www.thetvdb.com/series/${encodeURIComponent(slug)}/episodes/${encodedId}`;
         }
-        return `https://thetvdb.com/dereferrer/episode/${cleanId}`;
+        return `https://thetvdb.com/dereferrer/episode/${encodedId}`;
       } else if (item.media_type === 'movie' || isMoviePrefix) {
         const movieTitle = item.title;
         const movieSlug = movieTitle ? movieTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : '';
         if (movieSlug) {
-          return `https://www.thetvdb.com/movies/${movieSlug}`;
+          return `https://www.thetvdb.com/movies/${encodeURIComponent(movieSlug)}`;
         }
-        return `https://thetvdb.com/dereferrer/movie/${cleanId}`;
+        return `https://thetvdb.com/dereferrer/movie/${encodedId}`;
       } else {
         if (slug) {
-          return `https://www.thetvdb.com/series/${slug}`;
+          return `https://www.thetvdb.com/series/${encodeURIComponent(slug)}`;
         }
-        return `https://thetvdb.com/dereferrer/series/${cleanId}`;
+        return `https://thetvdb.com/dereferrer/series/${encodedId}`;
       }
     }
   }
@@ -222,25 +222,26 @@ function getTvdbUrl(item) {
 function getTmdbUrl(item) {
   if (item.tmdb_id) {
     const cleanId = String(item.tmdb_id).replace(/^(?:tmdb|movie|tv|series)-/i, '').trim();
-    if (cleanId) {
+    if (/^\d+$/.test(cleanId)) {
+      const encodedId = encodeURIComponent(cleanId);
       if (item.media_type === 'movie') {
         const movieTitle = item.title;
         const slug = movieTitle ? movieTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : '';
-        const idPart = slug ? `${cleanId}-${slug}` : cleanId;
+        const idPart = slug ? `${encodedId}-${encodeURIComponent(slug)}` : encodedId;
         return `https://www.themoviedb.org/movie/${idPart}`;
       } else if (item.media_type === 'episode') {
         const showTitle = item.grandparent_title || item.title;
         const slug = showTitle ? showTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : '';
-        const idPart = slug ? `${cleanId}-${slug}` : cleanId;
+        const idPart = slug ? `${encodedId}-${encodeURIComponent(slug)}` : encodedId;
         if (item.season_number != null && item.episode_number != null) {
-          return `https://www.themoviedb.org/tv/${idPart}/season/${item.season_number}/episode/${item.episode_number}`;
+          return `https://www.themoviedb.org/tv/${idPart}/season/${encodeURIComponent(item.season_number)}/episode/${encodeURIComponent(item.episode_number)}`;
         } else {
           return `https://www.themoviedb.org/tv/${idPart}`;
         }
       } else {
         const showTitle = item.grandparent_title || item.title;
         const slug = showTitle ? showTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : '';
-        const idPart = slug ? `${cleanId}-${slug}` : cleanId;
+        const idPart = slug ? `${encodedId}-${encodeURIComponent(slug)}` : encodedId;
         return `https://www.themoviedb.org/tv/${idPart}`;
       }
     }
@@ -291,7 +292,7 @@ function resolveImageUrl(url) {
   ) {
     return null;
   }
-  if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) {
+  if (url.startsWith('http://') || url.startsWith('https://')) {
     return url;
   }
   const cleanUrl = url.startsWith('/') ? url : `/${url}`;
@@ -1364,7 +1365,7 @@ function renderTimelineMonthsView() {
     const timeStr = count > 0 ? (hours > 0 ? `${hours}h ${remMins}m ${t('timeline.hours_watched')}` : `${remMins}m ${t('timeline.hours_watched')}`) : t('stats.no_activity');
     const posters = mData?.poster_urls || [];
     const validPosters = posters.map(url => resolveImageUrl(url)).filter(Boolean);
-    const posterImgs = validPosters.map(url => `<img src="${escapeHtml(url)}" class="month-card-poster" alt="Poster" loading="lazy" onerror="this.style.display='none'" />`).join('');
+    const posterImgs = validPosters.map(url => `<img src="${escapeHtml(url)}" class="month-card-poster" alt="Poster" loading="lazy" data-fallback-hide="1" />`).join('');
 
     html += `
       <div class="timeline-month-card ${count > 0 ? 'has-data' : 'empty'}" data-month-num="${monthNum}">
@@ -1430,7 +1431,7 @@ function renderTimelineYearsView() {
     const activeMonths = y.months ? y.months.length : 0;
     const posters = y.poster_urls || [];
     const validPosters = posters.map(url => resolveImageUrl(url)).filter(Boolean);
-    const posterImgs = validPosters.map(url => `<img src="${escapeHtml(url)}" class="year-card-poster" alt="Poster" loading="lazy" onerror="this.style.display='none'" />`).join('');
+    const posterImgs = validPosters.map(url => `<img src="${escapeHtml(url)}" class="year-card-poster" alt="Poster" loading="lazy" data-fallback-hide="1" />`).join('');
 
     html += `
       <div class="timeline-year-card" data-year="${y.year}">
@@ -1534,7 +1535,7 @@ function renderTimeline(days) {
     let msg = '';
     let actionBtn = '';
     if (state.timeline.search && !state.timeline.searchAllDates) {
-      msg = `No watch history matches "${state.timeline.search}" in ${monthName} ${state.timeline.selectedYear}.`;
+      msg = `No watch history matches "${escapeHtml(state.timeline.search)}" in ${monthName} ${state.timeline.selectedYear}.`;
       actionBtn = `<button class="btn btn-primary btn-sm" id="btn-empty-search-all" style="margin-top:12px;">Search Across All History (All Dates)</button>`;
     } else if (hasFilters) {
       msg = 'No watch history matches your timeline filters.';
@@ -1891,7 +1892,7 @@ function renderScrobbleCard(item, isHistory = false) {
 
   const resolvedThumb = resolveImageUrl(item.thumb_url);
   const posterHtml = resolvedThumb
-    ? `<img src="${escapeHtml(resolvedThumb)}" alt="${escapeHtml(item.title)}" class="scrobble-poster" onerror="this.outerHTML='<div class=\\'scrobble-poster\\'>🎬</div>'"/>`
+    ? `<img src="${escapeHtml(resolvedThumb)}" alt="${escapeHtml(item.title)}" class="scrobble-poster" data-fallback-emoji="🎬" data-fallback-class="scrobble-poster" />`
     : `<div class="scrobble-poster">${isEpisode ? '📺' : '🎬'}</div>`;
 
   const ratingHtml = item.user_rating
@@ -1904,7 +1905,7 @@ function renderScrobbleCard(item, isHistory = false) {
   if (isSelected) cardClasses.push('selected');
 
   const checkboxHtml = isHistory && state.history.selectMode
-    ? `<input type="checkbox" class="scrobble-checkbox" data-id="${item.id}" ${isSelected ? 'checked' : ''} onclick="event.stopPropagation()" />`
+    ? `<input type="checkbox" class="scrobble-checkbox" data-id="${item.id}" ${isSelected ? 'checked' : ''} />`
     : '';
 
   const imdbUrl = getImdbUrl(item);
@@ -1983,9 +1984,9 @@ function renderScrobbleCard(item, isHistory = false) {
         <div class="scrobble-card-meta">
           <span>${formatTime(item.watched_at)}</span>
           <div class="card-external-links">
-            <a href="${imdbUrl}" target="_blank" rel="noopener noreferrer" class="card-imdb-link" title="Open on IMDb" onclick="event.stopPropagation()">IMDb ↗</a>
-            <a href="${tvdbUrl}" target="_blank" rel="noopener noreferrer" class="card-tvdb-link" title="View on TheTVDB" onclick="event.stopPropagation()">TVDB ↗</a>
-            <a href="${tmdbUrl}" target="_blank" rel="noopener noreferrer" class="card-tmdb-link" title="View on TMDB" onclick="event.stopPropagation()">TMDB ↗</a>
+            <a href="${escapeHtml(imdbUrl)}" target="_blank" rel="noopener noreferrer" class="card-imdb-link" title="Open on IMDb">IMDb ↗</a>
+            <a href="${escapeHtml(tvdbUrl)}" target="_blank" rel="noopener noreferrer" class="card-tvdb-link" title="View on TheTVDB">TVDB ↗</a>
+            <a href="${escapeHtml(tmdbUrl)}" target="_blank" rel="noopener noreferrer" class="card-tmdb-link" title="View on TMDB">TMDB ↗</a>
           </div>
         </div>
         ${specsHtml}
@@ -2584,7 +2585,7 @@ function renderStats() {
           <span class="top-show-rank">#${idx + 1}</span>
           <div class="top-show-thumb">
             ${resolveImageUrl(show.thumb_url)
-              ? `<img src="${escapeHtml(resolveImageUrl(show.thumb_url))}" alt="${escapeHtml(show.show_title)}" onerror="this.outerHTML='📺'"/>`
+              ? `<img src="${escapeHtml(resolveImageUrl(show.thumb_url))}" alt="${escapeHtml(show.show_title)}" data-fallback-emoji="📺" />`
               : '📺'}
           </div>
           <div class="top-show-info">
@@ -2612,7 +2613,7 @@ function renderStats() {
           <span class="top-show-rank">#${idx + 1}</span>
           <div class="top-show-thumb">
             ${resolveImageUrl(movie.thumb_url)
-              ? `<img src="${escapeHtml(resolveImageUrl(movie.thumb_url))}" alt="${escapeHtml(movie.title)}" onerror="this.outerHTML='🎬'"/>`
+              ? `<img src="${escapeHtml(resolveImageUrl(movie.thumb_url))}" alt="${escapeHtml(movie.title)}" data-fallback-emoji="🎬" />`
               : '🎬'}
           </div>
           <div class="top-show-info">
@@ -3498,8 +3499,8 @@ function renderServerUsersPicker(container, inputEl, users, serviceName) {
     chip.dataset.id = u.id || '';
 
     const label = u.friendly_name && u.friendly_name !== u.username
-      ? `${u.username} <span style="opacity:0.6;font-size:0.75rem;">(${u.friendly_name})</span>`
-      : u.username;
+      ? `${escapeHtml(u.username)} <span style="opacity:0.6;font-size:0.75rem;">(${escapeHtml(u.friendly_name)})</span>`
+      : escapeHtml(u.username);
 
     chip.innerHTML = `<span class="chip-check">+</span> <span class="chip-label">${label}</span>`;
 
@@ -4373,7 +4374,7 @@ async function openDetailModal(item) {
           ${item.source_user ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-user-display">Watched By: <strong style="color:#c084fc;">👤 ${escapeHtml(item.source_user)}</strong></div>` : ''}
           ${item.is_rewatch ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-rewatch-display">Viewing: <strong style="color:#fbbf24;">🔁 Rewatch</strong></div>` : ''}
           ${(item.player_name || item.device_name) ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-device-display">Device: <strong style="color:#fff;">📱 ${escapeHtml(item.player_name || item.device_name)}${item.platform ? ` (${escapeHtml(item.platform)})` : ''}</strong> ${item.is_local === true ? '<span class="badge-mini-local">LAN</span>' : item.is_local === false ? '<span class="badge-mini-remote">Remote</span>' : ''}</div>` : ''}
-          ${(item.resolution || item.hdr_format || item.audio_codec || item.video_codec) ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-quality-display">Stream Specs: <strong style="color:#38bdf8;">${[item.resolution, item.hdr_format, item.video_codec, item.audio_codec ? (item.audio_channels ? `${item.audio_codec} ${item.audio_channels}` : item.audio_codec) : null].filter(Boolean).join(' • ')}</strong></div>` : ''}
+          ${(item.resolution || item.hdr_format || item.audio_codec || item.video_codec) ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-quality-display">Stream Specs: <strong style="color:#38bdf8;">${[item.resolution, item.hdr_format, item.video_codec, item.audio_codec ? (item.audio_channels ? `${item.audio_codec} ${item.audio_channels}` : item.audio_codec) : null].filter(Boolean).map(escapeHtml).join(' • ')}</strong></div>` : ''}
           ${item.studio ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-studio-display">Studio/Network: <strong style="color:#fff;">🏢 ${escapeHtml(item.studio)}</strong></div>` : ''}
           ${item.original_language ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-lang-display">Language: <strong style="color:#fff;">🌐 ${escapeHtml(item.original_language.toUpperCase())}</strong></div>` : ''}
           ${item.content_rating ? `<div style="font-size:0.85rem;color:var(--text-dim);" id="detail-content-rating-display">Rating: <strong style="color:#fff;border:1px solid rgba(255,255,255,0.25);padding:1px 5px;border-radius:4px;font-size:0.75rem;">${escapeHtml(item.content_rating)}</strong></div>` : ''}
@@ -4653,7 +4654,7 @@ async function openDetailModal(item) {
       if (resultsContainer) {
         resultsContainer.innerHTML = candidates.map(c => {
           const poster = c.image_url
-            ? `<img src="${escapeHtml(c.image_url)}" alt="${escapeHtml(c.name || '')}" style="width:38px;height:54px;object-fit:cover;border-radius:4px;flex-shrink:0;" onerror="this.outerHTML='<div style=\\\'width:38px;height:54px;background:rgba(255,255,255,0.06);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0;\\\'>🎬</div>'" />`
+            ? `<img src="${escapeHtml(c.image_url)}" alt="${escapeHtml(c.name || '')}" style="width:38px;height:54px;object-fit:cover;border-radius:4px;flex-shrink:0;" data-fallback-emoji="🎬" data-fallback-style="width:38px;height:54px;background:rgba(255,255,255,0.06);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0;" />`
             : `<div style="width:38px;height:54px;background:rgba(255,255,255,0.06);border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex-shrink:0;">🎬</div>`;
           const provBadge = c.provider === 'tmdb'
             ? `<span class="badge" style="background:rgba(16,185,129,0.18);color:#34d399;font-size:0.72rem;padding:2px 6px;border-radius:4px;">TMDB</span>`
@@ -5183,8 +5184,8 @@ function formatTime(isoStr) {
 }
 
 function escapeHtml(str) {
-  if (!str) return '';
-  return str
+  if (str === null || str === undefined) return '';
+  return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -5221,7 +5222,7 @@ function renderAdminUsers(users) {
   }
 
   el.adminUsersTbody.innerHTML = users.map(u => {
-    const initial = (u.display_name || u.email || 'U').charAt(0).toUpperCase();
+    const initial = escapeHtml((u.display_name || u.email || 'U').charAt(0).toUpperCase());
     const created = new Date(u.created_at).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
     const isSelf = state.user && u.id === state.user.id;
     const deleteBtn = isSelf
@@ -5240,7 +5241,7 @@ function renderAdminUsers(users) {
           </div>
         </td>
         <td>
-          <span class="role-badge role-${u.role}">${u.role}</span>
+          <span class="role-badge role-${escapeHtml(u.role)}">${escapeHtml(u.role)}</span>
         </td>
         <td><strong>${u.scrobble_count}</strong> scrobbles</td>
         <td class="text-muted">${created}</td>
@@ -5496,7 +5497,7 @@ function renderVersionInfo(info) {
         ? (info.release_notes.length > 200 ? info.release_notes.slice(0, 200) + '...' : info.release_notes)
         : `A newer release (v${info.latest_version}) was published on GitHub.`;
     }
-    if (el.adminVersionReleaseLink && info.release_url) {
+    if (el.adminVersionReleaseLink && info.release_url && /^https:\/\//i.test(info.release_url)) {
       el.adminVersionReleaseLink.href = info.release_url;
     }
   } else {
@@ -6245,7 +6246,7 @@ function renderAdminLogs(logs) {
 
   el.adminLogsViewer.innerHTML = logs.map(l => {
     const time = new Date(l.timestamp).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const level = (l.level || 'INFO').toUpperCase();
+    const level = escapeHtml((l.level || 'INFO').toUpperCase());
     const formattedMsg = formatLogMessage(l.message);
     const shortTarget = escapeHtml((l.target || '').replace(/^bingesync::/, ''));
     return `
@@ -6654,7 +6655,7 @@ async function loadCleanupItems() {
       el.cleanupItemsGrid.innerHTML = `
         <div style="grid-column: 1 / -1; text-align: center; padding: 40px; color: var(--text-muted);">
           <p style="color: #f87171; font-weight: 500;">Failed to scan libraries: ${escapeHtml(err.message)}</p>
-          <button class="btn btn-outline btn-sm" onclick="loadCleanupItems()" style="margin-top: 12px;">Try Again</button>
+          <button class="btn btn-outline btn-sm" data-action="retry-cleanup" style="margin-top: 12px;">Try Again</button>
         </div>
       `;
     }
@@ -6722,7 +6723,7 @@ function renderCleanupItems() {
     const fallbackEmoji = isMovie ? '🎬' : '📺';
     const posterImg = resolveImageUrl(item.poster_url);
     const posterHtml = posterImg
-      ? `<img src="${escapeHtml(posterImg)}" alt="${escapeHtml(item.title)}" class="cleanup-card-poster" loading="lazy" referrerpolicy="no-referrer" onerror="this.outerHTML='<div class=\\'cleanup-card-poster\\' style=\\'display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;\\'>${fallbackEmoji}</div>'" />`
+      ? `<img src="${escapeHtml(posterImg)}" alt="${escapeHtml(item.title)}" class="cleanup-card-poster" loading="lazy" referrerpolicy="no-referrer" data-fallback-emoji="${fallbackEmoji}" data-fallback-class="cleanup-card-poster" data-fallback-style="display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;" />`
       : `<div class="cleanup-card-poster" style="display:flex;align-items:center;justify-content:center;background:var(--bg-elevated);font-size:1.5rem;">${fallbackEmoji}</div>`;
 
     let extraBadge = '';
@@ -7288,7 +7289,7 @@ async function loadWrappedYear(year) {
           <div class="wrapped-top-card">
             <div class="wrapped-card-poster">
               <span class="wrapped-card-rank">#${idx + 1}</span>
-              ${resolveImageUrl(s.thumb_url) ? `<img src="${escapeHtml(resolveImageUrl(s.thumb_url))}" alt="${escapeHtml(s.show_title)}" onerror="this.parentElement.innerHTML='<div class=\\'wrapped-poster-fallback\\'>📺</div>'"/>` : '<div class="wrapped-poster-fallback">📺</div>'}
+              ${resolveImageUrl(s.thumb_url) ? `<img src="${escapeHtml(resolveImageUrl(s.thumb_url))}" alt="${escapeHtml(s.show_title)}" data-fallback-emoji="📺" data-fallback-parent-class="wrapped-poster-fallback" />` : '<div class="wrapped-poster-fallback">📺</div>'}
             </div>
             <div class="wrapped-card-info">
               <div class="wrapped-card-title" title="${escapeHtml(s.show_title)}">${escapeHtml(s.show_title)}</div>
@@ -7307,7 +7308,7 @@ async function loadWrappedYear(year) {
           <div class="wrapped-top-card">
             <div class="wrapped-card-poster">
               <span class="wrapped-card-rank">#${idx + 1}</span>
-              ${resolveImageUrl(m.thumb_url) ? `<img src="${escapeHtml(resolveImageUrl(m.thumb_url))}" alt="${escapeHtml(m.title)}" onerror="this.parentElement.innerHTML='<div class=\\'wrapped-poster-fallback\\'>🎬</div>'"/>` : '<div class="wrapped-poster-fallback">🎬</div>'}
+              ${resolveImageUrl(m.thumb_url) ? `<img src="${escapeHtml(resolveImageUrl(m.thumb_url))}" alt="${escapeHtml(m.title)}" data-fallback-emoji="🎬" data-fallback-parent-class="wrapped-poster-fallback" />` : '<div class="wrapped-poster-fallback">🎬</div>'}
             </div>
             <div class="wrapped-card-info">
               <div class="wrapped-card-title" title="${escapeHtml(m.title)}">${escapeHtml(m.title)}${m.year ? ` (${m.year})` : ''}</div>
@@ -7477,7 +7478,7 @@ function renderDuplicateGroups() {
     const resolvedThumb = resolveImageUrl(rawThumb);
     const fallbackEmoji = isEpisode ? '📺' : '🎬';
     const posterHtml = resolvedThumb
-      ? `<img src="${escapeHtml(resolvedThumb)}" class="dup-group-poster" alt="${escapeHtml(mainTitle)}" onerror="this.outerHTML='<div class=\\'dup-group-poster\\'>${fallbackEmoji}</div>';" />`
+      ? `<img src="${escapeHtml(resolvedThumb)}" class="dup-group-poster" alt="${escapeHtml(mainTitle)}" data-fallback-emoji="${fallbackEmoji}" data-fallback-class="dup-group-poster" />`
       : `<div class="dup-group-poster">${fallbackEmoji}</div>`;
 
     let scrobblesHtml = '';
@@ -7516,7 +7517,7 @@ function renderDuplicateGroups() {
           <div class="dup-group-info">
             <h4 class="dup-group-title">
               <span>${escapeHtml(mainTitle)}</span>
-              <span class="badge-pill" style="font-size:0.7rem;text-transform:uppercase;">${group.media_type}</span>
+              <span class="badge-pill" style="font-size:0.7rem;text-transform:uppercase;">${escapeHtml(group.media_type)}</span>
             </h4>
             <div class="dup-group-subtitle">${escapeHtml(subTitle)}</div>
           </div>
@@ -7830,6 +7831,54 @@ if (el.btnSetupSave) {
         el.setupSaveError.style.display = 'block';
       }
     }
+  });
+}
+
+// CSP-safe delegated handlers for image fallbacks, link/checkbox propagation, and actions
+document.addEventListener('error', (e) => {
+  const target = e.target;
+  if (!(target instanceof HTMLImageElement)) return;
+  if (target.dataset.fallbackHide) {
+    target.style.display = 'none';
+    return;
+  }
+  const emoji = target.dataset.fallbackEmoji;
+  if (emoji === undefined) return;
+  const parentClass = target.dataset.fallbackParentClass;
+  if (parentClass && target.parentElement) {
+    const div = document.createElement('div');
+    div.className = parentClass;
+    div.textContent = emoji;
+    target.parentElement.replaceChildren(div);
+    return;
+  }
+  const fbClass = target.dataset.fallbackClass;
+  const fbStyle = target.dataset.fallbackStyle;
+  if (fbClass || fbStyle) {
+    const div = document.createElement('div');
+    if (fbClass) div.className = fbClass;
+    if (fbStyle) div.style.cssText = fbStyle;
+    div.textContent = emoji;
+    target.replaceWith(div);
+  } else {
+    target.replaceWith(document.createTextNode(emoji));
+  }
+}, true);
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('.scrobble-checkbox, .card-imdb-link, .card-tvdb-link, .card-tmdb-link')) {
+    e.stopPropagation();
+    return;
+  }
+  if (e.target.closest('[data-action="retry-cleanup"]')) {
+    loadCleanupItems();
+  }
+}, true);
+
+const formSetupWizard = document.getElementById('form-setup-wizard');
+if (formSetupWizard) {
+  formSetupWizard.addEventListener('submit', (e) => {
+    e.preventDefault();
   });
 }
 

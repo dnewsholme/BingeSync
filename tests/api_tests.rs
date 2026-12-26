@@ -1806,10 +1806,29 @@ async fn test_image_cache_serving_and_background_worker() {
     let test_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]; // JPEG header bytes
     tokio::fs::write(&test_img_path, &test_bytes).await.unwrap();
 
+    // Create authenticated user for image endpoint
+    sqlx::query("INSERT INTO users (id, email, display_name, webhook_token, role) VALUES ('img_user', 'img@test.local', 'Img User', 'img-tok', 'user')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let img_jwt = create_jwt("img_user", "img@test.local", &config.jwt_secret).unwrap();
+
+    // 1b. Unauthenticated request must be rejected with 401
+    let unauth_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/images/test_poster.jpg")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(unauth_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     // 2. Request GET /api/v1/images/test_poster.jpg
     let req = Request::builder()
         .method("GET")
         .uri("/api/v1/images/test_poster.jpg")
+        .header(header::AUTHORIZATION, format!("Bearer {}", img_jwt))
         .body(Body::empty())
         .unwrap();
 
@@ -1821,7 +1840,7 @@ async fn test_image_cache_serving_and_background_worker() {
     );
     assert_eq!(
         res.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=31536000, immutable"
+        "private, max-age=31536000, immutable"
     );
     let body = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
@@ -1832,6 +1851,7 @@ async fn test_image_cache_serving_and_background_worker() {
     let not_found_req = Request::builder()
         .method("GET")
         .uri("/api/v1/images/nonexistent_image.jpg")
+        .header(header::AUTHORIZATION, format!("Bearer {}", img_jwt))
         .body(Body::empty())
         .unwrap();
     let not_found_res = app.clone().oneshot(not_found_req).await.unwrap();
@@ -1841,6 +1861,7 @@ async fn test_image_cache_serving_and_background_worker() {
     let traversal_req = Request::builder()
         .method("GET")
         .uri("/api/v1/images/..%2F..%2Fetc%2Fpasswd")
+        .header(header::AUTHORIZATION, format!("Bearer {}", img_jwt))
         .body(Body::empty())
         .unwrap();
     let traversal_res = app.clone().oneshot(traversal_req).await.unwrap();
@@ -1910,10 +1931,11 @@ async fn test_image_cache_serving_and_background_worker() {
         let cached_path = temp_dir.path().join(filename);
         assert!(cached_path.exists());
 
-        // Verify requesting the cached image returns 200 OK
+        // Verify requesting the cached image returns 200 OK when authenticated
         let img_req = Request::builder()
             .method("GET")
             .uri(&thumb_url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", img_jwt))
             .body(Body::empty())
             .unwrap();
         let img_res = app.oneshot(img_req).await.unwrap();
@@ -1977,7 +1999,9 @@ async fn test_sonarr_delete_options() {
         axum::serve(listener, mock_sonarr_router).await.unwrap();
     });
 
-    let config = Arc::new(Config::from_env());
+    let mut cfg = Config::from_env();
+    cfg.dev_login_enabled = true;
+    let config = Arc::new(cfg);
     let state = AppState::new(pool.clone(), config.clone(), None);
     let app = create_api_router(state);
 
@@ -2859,7 +2883,7 @@ async fn test_admin_settings_logs_and_tasks_management() {
         serde_json::from_slice(&body).unwrap();
 
     assert!(settings.tvdb_api_key_configured);
-    assert_eq!(settings.tvdb_pin.as_deref(), Some("1234"));
+    assert_eq!(settings.tvdb_pin.as_deref(), Some("12••"));
     assert!(settings
         .tvdb_api_key_masked
         .as_deref()
@@ -3922,8 +3946,8 @@ async fn test_openapi_spec_and_swagger_ui() {
         .to_str()
         .unwrap();
     assert!(csp.contains("cdn.jsdelivr.net"));
-    assert!(csp.contains("cdnjs.cloudflare.com"));
-    assert!(csp.contains("unpkg.com"));
+    assert!(!csp.contains("cdnjs.cloudflare.com"));
+    assert!(!csp.contains("unpkg.com"));
     let docs_body = String::from_utf8(
         axum::body::to_bytes(docs_res.into_body(), usize::MAX)
             .await
@@ -6115,7 +6139,9 @@ async fn test_tmdb_metadata_enrichment_worker() {
 #[tokio::test]
 async fn test_admin_settings_metadata_source_and_tmdb() {
     let pool = init_db("sqlite::memory:").await.unwrap();
-    let config = Arc::new(Config::from_env());
+    let mut cfg = Config::from_env();
+    cfg.dev_login_enabled = true;
+    let config = Arc::new(cfg);
     let state = AppState::new(pool.clone(), config.clone(), None);
     let app = bingesync::api::create_api_router(state.clone());
 
@@ -8214,14 +8240,16 @@ async fn test_oidc_admin_group_configuration_and_evaluation() {
     .unwrap();
     assert!(user_b.is_admin(custom_group_setting));
 
-    // Case C: Standard default group "administrator" still recognized -> should be admin
+    // Case C: When custom admin group is set, generic "administrator" does NOT grant admin;
+    // when unset (None), default admin group names still apply.
     let user_c: bingesync::auth::OidcUserInfo = serde_json::from_value(json!({
         "sub": "sub-789",
         "email": "user_c@example.com",
         "groups": ["administrator"]
     }))
     .unwrap();
-    assert!(user_c.is_admin(custom_group_setting));
+    assert!(!user_c.is_admin(custom_group_setting));
+    assert!(user_c.is_admin(None));
 
     // Case D: User in object-based group list [{"name": "bingesync-moderators"}] -> should be admin
     let user_d: bingesync::auth::OidcUserInfo = serde_json::from_value(json!({
@@ -8378,7 +8406,8 @@ async fn test_first_run_setup_flow_and_initial_admin_promotion() {
     let status2: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status2["needs_setup"], false);
     assert_eq!(status2["completed"], true);
-    assert_eq!(status2["user_count"], 2);
+    assert!(status2.get("user_count").is_none());
+    assert!(status2.get("oidc_issuer_url").is_none());
 
     // 6. Verify subsequent attempts to call /api/v1/setup/save are rejected with 403 Forbidden
     let req_save_forbidden = Request::builder()
@@ -8543,14 +8572,14 @@ async fn test_user_api_keys_crud_scoping_and_authentication() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // 8. Third-party authentication via Query Param ?api_key=<api_key>
+    // 8. Third-party authentication via Query Param ?api_key=<api_key> must be rejected (401)
     let req = Request::builder()
         .method("GET")
         .uri(format!("/api/v1/auth/me?api_key={}", full_api_key_a))
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // 9. Scoping verification:
     // Create scrobbles for User A and User B
@@ -10002,7 +10031,7 @@ async fn test_fetch_plex_and_jellyfin_users_endpoints() {
             .unwrap();
     assert!(cached_count >= 3);
 
-    // 5. Test Plex GET endpoint with query params
+    // 5. Verify insecure Plex GET endpoint with query params is removed (405)
     let req = Request::builder()
         .method("GET")
         .uri(format!(
@@ -10013,7 +10042,7 @@ async fn test_fetch_plex_and_jellyfin_users_endpoints() {
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     // 6. Fetch Jellyfin users with payload
     let req = Request::builder()
@@ -10068,10 +10097,11 @@ async fn test_fetch_plex_and_jellyfin_users_endpoints() {
     .unwrap();
 
     let req = Request::builder()
-        .method("GET")
+        .method("POST")
         .uri("/api/v1/user/settings/jellyfin/users")
         .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -10266,12 +10296,13 @@ async fn test_emby_sync_and_user_lookup_endpoints() {
         .unwrap()
         .contains('•'));
 
-    // 6. Test Emby User Lookup via GET (using saved user credentials)
+    // 6. Test Emby User Lookup via POST (using saved user credentials; GET is disallowed)
     let req = Request::builder()
-        .method("GET")
+        .method("POST")
         .uri("/api/v1/user/settings/emby/users")
         .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
         .unwrap();
 
     let resp = app.clone().oneshot(req).await.unwrap();
@@ -12539,5 +12570,172 @@ async fn test_webhook_update_preserves_overview_and_tvdb_fetches_translations() 
     assert_eq!(
         meta_222.overview.as_deref(),
         Some("English overview from translations fallback endpoint.")
+    );
+}
+
+#[tokio::test]
+async fn test_security_audit_regressions() {
+    let (app, pool, config) = setup_test_app().await;
+
+    // 1. Create a user without setting setup_completed -> /setup/save & /setup/test-oidc must be 403
+    let user_a = bingesync::api::auth::get_or_create_user_with_sid(
+        &pool,
+        "sec_a@example.com",
+        "Sec A",
+        Some("sub-sec-a"),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let user_b = bingesync::api::auth::get_or_create_user_with_sid(
+        &pool,
+        "sec_b@example.com",
+        "Sec B",
+        Some("sub-sec-b"),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let save_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/setup/save")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "oidc_issuer_url": "https://evil.example.com",
+                "oidc_client_id": "evil-client"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(save_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let test_oidc_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/setup/test-oidc")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "issuer_url": "http://127.0.0.1:9999" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(test_oidc_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. OIDC email fallback must reject collision when user already has a different oidc_sub
+    let collision_res = bingesync::api::auth::get_or_create_user_with_sid(
+        &pool,
+        "sec_a@example.com",
+        "Attacker",
+        Some("sub-attacker"),
+        None,
+        None,
+        None,
+        false,
+    )
+    .await;
+    assert!(collision_res.is_err());
+
+    // 3. Logout revokes JWT and re-login does NOT resurrect previously revoked JWT
+    let old_jwt = create_jwt(&user_a.id, &user_a.email, &config.jwt_secret).unwrap();
+    let logout_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/logout")
+        .header(header::AUTHORIZATION, format!("Bearer {}", old_jwt))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(logout_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // Old JWT is now rejected
+    let me_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/auth/me")
+        .header(header::AUTHORIZATION, format!("Bearer {}", old_jwt))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(me_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Re-login preserves revocation timestamp so old JWT stays invalid
+    let _ = bingesync::api::auth::get_or_create_user_with_sid(
+        &pool,
+        &user_a.email,
+        "Sec A",
+        Some("sub-sec-a"),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let me_req2 = Request::builder()
+        .method("GET")
+        .uri("/api/v1/auth/me")
+        .header(header::AUTHORIZATION, format!("Bearer {}", old_jwt))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(me_req2).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. dev-login is blocked once oidc_enabled is true in system_settings
+    bingesync::api::settings::set_db_setting(&pool, "oidc_enabled", "true")
+        .await
+        .unwrap();
+    let dev_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/dev-login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "email": "admin@test.local", "role": "admin" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(dev_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. CSRF blocks cross-origin cookie-authenticated mutation
+    let user_b_jwt = create_jwt(&user_b.id, &user_b.email, &config.jwt_secret).unwrap();
+    let csrf_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/user/regenerate-token")
+        .header(header::COOKIE, format!("bingesync_token={}", user_b_jwt))
+        .header("origin", "https://attacker.example.com")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(csrf_req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 6. delete_by_date rejects wildcard '%'
+    let del_wildcard_req = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/history/by-date?date=%25")
+        .header(header::AUTHORIZATION, format!("Bearer {}", user_b_jwt))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(del_wildcard_req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
     );
 }

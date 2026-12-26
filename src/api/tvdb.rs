@@ -434,7 +434,11 @@ impl TvdbClient {
         let clean_id = series_id
             .strip_prefix("series-")
             .or_else(|| series_id.strip_prefix("movie-"))
-            .unwrap_or(series_id);
+            .unwrap_or(series_id)
+            .trim();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid TVDB series ID".to_string());
+        }
 
         tracing::info!(series_id = %clean_id, "Fetching series extended metadata from TheTVDB");
         let token = self.get_token().await?;
@@ -503,7 +507,11 @@ impl TvdbClient {
         let clean_id = series_id
             .strip_prefix("series-")
             .or_else(|| series_id.strip_prefix("movie-"))
-            .unwrap_or(series_id);
+            .unwrap_or(series_id)
+            .trim();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid TVDB series ID".to_string());
+        }
 
         let token = self.get_token().await?;
         let mut url = format!("{}/series/{}/episodes/default", self.base_url, clean_id);
@@ -565,7 +573,11 @@ impl TvdbClient {
         let clean_id = movie_id
             .strip_prefix("movie-")
             .or_else(|| movie_id.strip_prefix("series-"))
-            .unwrap_or(movie_id);
+            .unwrap_or(movie_id)
+            .trim();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid TVDB movie ID".to_string());
+        }
 
         tracing::info!(movie_id = %clean_id, "Fetching movie extended metadata from TheTVDB");
         let token = self.get_token().await?;
@@ -1343,9 +1355,10 @@ pub async fn process_missing_metadata_batch_provider(
                     if is_episode {
                         let show_name = item.grandparent_title.as_deref().unwrap_or(&item.title);
                         let _ = sqlx::query(
-                            "UPDATE scrobbles SET metadata_updated_at = datetime('now') WHERE id = ? OR (grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?)))"
+                            "UPDATE scrobbles SET metadata_updated_at = datetime('now') WHERE id = ? OR (user_id = ? AND grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?)))"
                         )
                         .bind(&item.id)
+                        .bind(&item.user_id)
                         .bind(show_name)
                         .execute(&state.pool)
                         .await;
@@ -1523,7 +1536,7 @@ pub async fn process_missing_metadata_batch_provider(
                         ELSE view_offset_ms
                     END,
                     metadata_updated_at = datetime('now')
-                WHERE id = ? OR (grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))
+                WHERE id = ? OR (user_id = ? AND ((grandparent_title IS NOT NULL AND LOWER(TRIM(grandparent_title)) = LOWER(TRIM(?))) OR (media_type = 'episode' AND LOWER(TRIM(title)) = LOWER(TRIM(?)))))
                 "#
             )
             .bind(&meta.genres)
@@ -1543,6 +1556,7 @@ pub async fn process_missing_metadata_batch_provider(
             .bind(meta.duration_ms)
             .bind(meta.duration_ms)
             .bind(&item.id)
+            .bind(&item.user_id)
             .bind(show_name)
             .bind(show_name)
             .execute(&state.pool)

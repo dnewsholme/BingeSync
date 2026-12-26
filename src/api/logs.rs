@@ -33,6 +33,48 @@ pub struct LogBuffer {
     entries: RwLock<VecDeque<LogEntry>>,
 }
 
+fn redact_log_message(message: &str) -> String {
+    let mut out = crate::api::ssrf::redact_url_secrets(message);
+    for key in ["apikey=", "api_key=", "token=", "X-Plex-Token=", "x-plex-token="] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(key) {
+            let val_start = search_from + rel + key.len();
+            let val_end = out[val_start..]
+                .find(|c: char| matches!(c, '&' | ' ' | '"' | '\'' | ')' | ']' | '}' | ';' | ',' | '\n' | '\r'))
+                .map(|i| val_start + i)
+                .unwrap_or(out.len());
+            if val_end > val_start && &out[val_start..val_end] != "[REDACTED]" {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                search_from = val_start + "[REDACTED]".len();
+            } else {
+                search_from = val_end;
+            }
+        }
+    }
+    // Redact common webhook secret path segments (Discord, Slack, Telegram, Gotify)
+    for prefix in [
+        "/api/webhooks/",
+        "/services/",
+        "/bot",
+    ] {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let seg_start = search_from + rel + prefix.len();
+            let seg_end = out[seg_start..]
+                .find(|c: char| matches!(c, ' ' | '"' | '\'' | '?' | '#' | ')' | ']' | '}' | '\n' | '\r'))
+                .map(|i| seg_start + i)
+                .unwrap_or(out.len());
+            if seg_end > seg_start && &out[seg_start..seg_end] != "[REDACTED]" {
+                out.replace_range(seg_start..seg_end, "[REDACTED]");
+                search_from = seg_start + "[REDACTED]".len();
+            } else {
+                search_from = seg_end;
+            }
+        }
+    }
+    out
+}
+
 impl LogBuffer {
     pub fn new(max_entries: usize) -> Self {
         Self {
@@ -49,7 +91,7 @@ impl LogBuffer {
             timestamp: chrono::Utc::now().to_rfc3339(),
             level: level.to_uppercase(),
             target: target.to_string(),
-            message: message.to_string(),
+            message: redact_log_message(message),
         };
 
         if let Ok(mut lock) = self.entries.write() {

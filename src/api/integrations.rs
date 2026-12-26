@@ -163,48 +163,38 @@ pub async fn check_media_in_library(
         if let (Some(ref radarr_url), Some(ref api_key)) = (user_radarr_url, user_radarr_key) {
             if let Ok(safe_url) = crate::api::ssrf::validate_integration_url(radarr_url) {
                 let lookup_url = format!("{}/api/v3/movie/lookup", safe_url.as_str().trim_end_matches('/'));
-                let mut res = client
+                let res = client
                     .get(&lookup_url)
                     .header("X-Api-Key", api_key)
                     .query(&[("term", &query.title)])
                     .send()
                     .await;
 
-                if res.is_err() && safe_url.scheme() == "https" {
-                    let mut fallback_url = safe_url.clone();
-                    if fallback_url.set_scheme("http").is_ok() {
-                        let fallback_req = format!("{}/api/v3/movie/lookup", fallback_url.as_str().trim_end_matches('/'));
-                        if let Ok(f_res) = client.get(&fallback_req).header("X-Api-Key", api_key).query(&[("term", &query.title)]).send().await {
-                            if f_res.status().is_success() {
-                                res = Ok(f_res);
-                            }
-                        }
-                    }
-                }
-
                 match res {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Ok(movies) = resp.json::<Vec<serde_json::Value>>().await {
-                            for m in movies {
-                                let m_id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                                let title_match = m.get("title").and_then(|v| v.as_str()).map(|t| t.eq_ignore_ascii_case(&query.title)).unwrap_or(false);
-                                let year_match = match (query.year, m.get("year").and_then(|y| y.as_i64())) {
-                                    (Some(qy), Some(my)) => (qy as i64 - my).abs() <= 1,
-                                    _ => true,
-                                };
+                        if let Ok(bytes) = crate::api::ssrf::read_bounded_bytes(resp, 10 * 1024 * 1024).await {
+                            if let Ok(movies) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+                                for m in movies {
+                                    let m_id = m.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let title_match = m.get("title").and_then(|v| v.as_str()).map(|t| t.eq_ignore_ascii_case(&query.title)).unwrap_or(false);
+                                    let year_match = match (query.year, m.get("year").and_then(|y| y.as_i64())) {
+                                        (Some(qy), Some(my)) => (qy as i64 - my).abs() <= 1,
+                                        _ => true,
+                                    };
 
-                                if m_id > 0 && (title_match || year_match) {
-                                    let has_file = m.get("hasFile").and_then(|v| v.as_bool()).unwrap_or(false);
-                                    let size_on_disk = m.get("sizeOnDisk").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    tracing::info!(service = "radarr", user_id = %auth.user_id, title = %query.title, movie_id = m_id, has_file = has_file, "Movie match found in Radarr");
-                                    return Ok(Json(serde_json::json!({
-                                        "found": true,
-                                        "service": "radarr",
-                                        "movie_id": m_id,
-                                        "title": m.get("title"),
-                                        "has_file": has_file,
-                                        "size_on_disk": size_on_disk,
-                                    })));
+                                    if m_id > 0 && (title_match || year_match) {
+                                        let has_file = m.get("hasFile").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let size_on_disk = m.get("sizeOnDisk").and_then(|v| v.as_i64()).unwrap_or(0);
+                                        tracing::info!(service = "radarr", user_id = %auth.user_id, title = %query.title, movie_id = m_id, has_file = has_file, "Movie match found in Radarr");
+                                        return Ok(Json(serde_json::json!({
+                                            "found": true,
+                                            "service": "radarr",
+                                            "movie_id": m_id,
+                                            "title": m.get("title"),
+                                            "has_file": has_file,
+                                            "size_on_disk": size_on_disk,
+                                        })));
+                                    }
                                 }
                             }
                         }
@@ -213,7 +203,7 @@ pub async fn check_media_in_library(
                         tracing::warn!(service = "radarr", status = %resp.status(), title = %query.title, "Radarr movie lookup returned error HTTP status");
                     }
                     Err(e) => {
-                        tracing::warn!(service = "radarr", error = %e, title = %query.title, "Failed to connect to Radarr for movie lookup");
+                        tracing::warn!(service = "radarr", error = %e.without_url(), title = %query.title, "Failed to connect to Radarr for movie lookup");
                     }
                 }
             }
@@ -230,38 +220,28 @@ pub async fn check_media_in_library(
             if let Ok(safe_url) = crate::api::ssrf::validate_integration_url(sonarr_url) {
                 let search_term = query.grandparent_title.as_deref().unwrap_or(&query.title);
                 let lookup_url = format!("{}/api/v3/series/lookup", safe_url.as_str().trim_end_matches('/'));
-                let mut res = client
+                let res = client
                     .get(&lookup_url)
                     .header("X-Api-Key", api_key)
                     .query(&[("term", search_term)])
                     .send()
                     .await;
 
-                if res.is_err() && safe_url.scheme() == "https" {
-                    let mut fallback_url = safe_url.clone();
-                    if fallback_url.set_scheme("http").is_ok() {
-                        let fallback_req = format!("{}/api/v3/series/lookup", fallback_url.as_str().trim_end_matches('/'));
-                        if let Ok(f_res) = client.get(&fallback_req).header("X-Api-Key", api_key).query(&[("term", search_term)]).send().await {
-                            if f_res.status().is_success() {
-                                res = Ok(f_res);
-                            }
-                        }
-                    }
-                }
-
                 match res {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Ok(series_list) = resp.json::<Vec<serde_json::Value>>().await {
-                            for s in series_list {
-                                let s_id = s.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                                if s_id > 0 {
-                                    tracing::info!(service = "sonarr", user_id = %auth.user_id, series = %search_term, series_id = s_id, "Series match found in Sonarr");
-                                    return Ok(Json(serde_json::json!({
-                                        "found": true,
-                                        "service": "sonarr",
-                                        "series_id": s_id,
-                                        "title": s.get("title"),
-                                    })));
+                        if let Ok(bytes) = crate::api::ssrf::read_bounded_bytes(resp, 10 * 1024 * 1024).await {
+                            if let Ok(series_list) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+                                for s in series_list {
+                                    let s_id = s.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    if s_id > 0 {
+                                        tracing::info!(service = "sonarr", user_id = %auth.user_id, series = %search_term, series_id = s_id, "Series match found in Sonarr");
+                                        return Ok(Json(serde_json::json!({
+                                            "found": true,
+                                            "service": "sonarr",
+                                            "series_id": s_id,
+                                            "title": s.get("title"),
+                                        })));
+                                    }
                                 }
                             }
                         }
@@ -270,7 +250,7 @@ pub async fn check_media_in_library(
                         tracing::warn!(service = "sonarr", status = %resp.status(), series = %search_term, "Sonarr series lookup returned error HTTP status");
                     }
                     Err(e) => {
-                        tracing::warn!(service = "sonarr", error = %e, series = %search_term, "Failed to connect to Sonarr for series lookup");
+                        tracing::warn!(service = "sonarr", error = %e.without_url(), series = %search_term, "Failed to connect to Sonarr for series lookup");
                     }
                 }
             }
@@ -308,21 +288,7 @@ pub async fn delete_from_radarr(
     })?;
 
     let client = &state.http_client;
-
-    let mut base_url = safe_url.as_str().trim_end_matches('/').to_string();
-    if safe_url.scheme() == "https" {
-        let probe = client.get(format!("{}/api/v3/system/status", base_url)).header("X-Api-Key", api_key).send().await;
-        if probe.is_err() {
-            let mut fallback = safe_url.clone();
-            if fallback.set_scheme("http").is_ok() {
-                if let Ok(f_res) = client.get(format!("{}/api/v3/system/status", fallback.as_str().trim_end_matches('/'))).header("X-Api-Key", api_key).send().await {
-                    if f_res.status().is_success() || f_res.status() == StatusCode::UNAUTHORIZED {
-                        base_url = fallback.as_str().trim_end_matches('/').to_string();
-                    }
-                }
-            }
-        }
-    }
+    let base_url = safe_url.as_str().trim_end_matches('/').to_string();
 
     let delete_files = payload.delete_files.unwrap_or(true);
     let target_url = format!(
@@ -400,21 +366,7 @@ pub async fn delete_from_sonarr(
     })?;
 
     let client = &state.http_client;
-
-    let mut base_url = safe_url.as_str().trim_end_matches('/').to_string();
-    if safe_url.scheme() == "https" {
-        let probe = client.get(format!("{}/api/v3/system/status", base_url)).header("X-Api-Key", api_key).send().await;
-        if probe.is_err() {
-            let mut fallback = safe_url.clone();
-            if fallback.set_scheme("http").is_ok() {
-                if let Ok(f_res) = client.get(format!("{}/api/v3/system/status", fallback.as_str().trim_end_matches('/'))).header("X-Api-Key", api_key).send().await {
-                    if f_res.status().is_success() || f_res.status() == StatusCode::UNAUTHORIZED {
-                        base_url = fallback.as_str().trim_end_matches('/').to_string();
-                    }
-                }
-            }
-        }
-    }
+    let base_url = safe_url.as_str().trim_end_matches('/').to_string();
     let base_url = base_url.as_str();
     let action = payload.action.as_deref().unwrap_or("delete_series");
 
@@ -945,18 +897,40 @@ pub async fn fetch_cleanup_items_internal(
 ) -> CleanupResponse {
     let client = &state.http_client;
 
-    // 1. Resolve Radarr config
-    let user_radarr_url = crate::api::user_settings::get_user_setting(&state.pool, user_id, "radarr_url").await
-        .or_else(|| std::env::var("RADARR_URL").ok());
-    let user_radarr_key = crate::api::user_settings::get_user_setting(&state.pool, user_id, "radarr_api_key").await
-        .or_else(|| std::env::var("RADARR_API_KEY").ok());
+    // 1. Resolve Radarr config atomically as a (url, api_key) pair
+    let (user_radarr_url, user_radarr_key) = match crate::api::user_settings::get_user_setting(&state.pool, user_id, "radarr_url")
+        .await
+        .filter(|u| !u.trim().is_empty())
+    {
+        Some(u) => {
+            let k = crate::api::user_settings::get_user_setting(&state.pool, user_id, "radarr_api_key")
+                .await
+                .filter(|k| !k.trim().is_empty());
+            (Some(u), k)
+        }
+        None => (
+            std::env::var("RADARR_URL").ok().filter(|u| !u.trim().is_empty()),
+            std::env::var("RADARR_API_KEY").ok().filter(|k| !k.trim().is_empty()),
+        ),
+    };
     let radarr_configured = user_radarr_url.is_some() && user_radarr_key.is_some();
 
-    // 2. Resolve Sonarr config
-    let user_sonarr_url = crate::api::user_settings::get_user_setting(&state.pool, user_id, "sonarr_url").await
-        .or_else(|| std::env::var("SONARR_URL").ok());
-    let user_sonarr_key = crate::api::user_settings::get_user_setting(&state.pool, user_id, "sonarr_api_key").await
-        .or_else(|| std::env::var("SONARR_API_KEY").ok());
+    // 2. Resolve Sonarr config atomically as a (url, api_key) pair
+    let (user_sonarr_url, user_sonarr_key) = match crate::api::user_settings::get_user_setting(&state.pool, user_id, "sonarr_url")
+        .await
+        .filter(|u| !u.trim().is_empty())
+    {
+        Some(u) => {
+            let k = crate::api::user_settings::get_user_setting(&state.pool, user_id, "sonarr_api_key")
+                .await
+                .filter(|k| !k.trim().is_empty());
+            (Some(u), k)
+        }
+        None => (
+            std::env::var("SONARR_URL").ok().filter(|u| !u.trim().is_empty()),
+            std::env::var("SONARR_API_KEY").ok().filter(|k| !k.trim().is_empty()),
+        ),
+    };
     let sonarr_configured = user_sonarr_url.is_some() && user_sonarr_key.is_some();
 
     tracing::info!(
@@ -999,23 +973,12 @@ pub async fn fetch_cleanup_items_internal(
 
                 if !watched_movies.is_empty() {
                     let req_url = format!("{}/api/v3/movie", safe_url.as_str().trim_end_matches('/'));
-                    let mut res = client.get(&req_url).header("X-Api-Key", r_key.as_str()).send().await;
-
-                    if res.is_err() && safe_url.scheme() == "https" {
-                        let mut fallback_url = safe_url.clone();
-                        if fallback_url.set_scheme("http").is_ok() {
-                            let fallback_req = format!("{}/api/v3/movie", fallback_url.as_str().trim_end_matches('/'));
-                            if let Ok(fallback_res) = client.get(&fallback_req).header("X-Api-Key", r_key.as_str()).send().await {
-                                if fallback_res.status().is_success() {
-                                    res = Ok(fallback_res);
-                                }
-                            }
-                        }
-                    }
+                    let res = client.get(&req_url).header("X-Api-Key", r_key.as_str()).send().await;
 
                     match res {
                         Ok(resp) if resp.status().is_success() => {
-                            if let Ok(radarr_movies) = resp.json::<Vec<serde_json::Value>>().await {
+                            if let Ok(bytes) = crate::api::ssrf::read_bounded_bytes(resp, 25 * 1024 * 1024).await {
+                            if let Ok(radarr_movies) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
                                 let total_radarr_count = radarr_movies.len();
                                 for rm in radarr_movies {
                                     let rm_id = rm.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1072,6 +1035,7 @@ pub async fn fetch_cleanup_items_internal(
                                     fetched_movies = total_radarr_count,
                                     "Successfully scanned Radarr movies for cleanup"
                                 );
+                            }
                             }
                         }
                         Ok(resp) => {
@@ -1166,23 +1130,12 @@ pub async fn fetch_cleanup_items_internal(
                     }
 
                     let req_url = format!("{}/api/v3/series", safe_url.as_str().trim_end_matches('/'));
-                    let mut res = client.get(&req_url).header("X-Api-Key", s_key.as_str()).send().await;
-
-                    if res.is_err() && safe_url.scheme() == "https" {
-                        let mut fallback_url = safe_url.clone();
-                        if fallback_url.set_scheme("http").is_ok() {
-                            let fallback_req = format!("{}/api/v3/series", fallback_url.as_str().trim_end_matches('/'));
-                            if let Ok(fallback_res) = client.get(&fallback_req).header("X-Api-Key", s_key.as_str()).send().await {
-                                if fallback_res.status().is_success() {
-                                    res = Ok(fallback_res);
-                                }
-                            }
-                        }
-                    }
+                    let res = client.get(&req_url).header("X-Api-Key", s_key.as_str()).send().await;
 
                     match res {
                         Ok(resp) if resp.status().is_success() => {
-                            if let Ok(sonarr_series) = resp.json::<Vec<serde_json::Value>>().await {
+                            if let Ok(bytes) = crate::api::ssrf::read_bounded_bytes(resp, 25 * 1024 * 1024).await {
+                            if let Ok(sonarr_series) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
                                 let total_sonarr_count = sonarr_series.len();
                                 for ss in sonarr_series {
                                     let ss_id = ss.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1298,6 +1251,7 @@ pub async fn fetch_cleanup_items_internal(
                                     fetched_series = total_sonarr_count,
                                     "Successfully scanned Sonarr series for cleanup"
                                 );
+                            }
                             }
                         }
                         Ok(resp) => {

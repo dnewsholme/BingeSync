@@ -80,10 +80,15 @@ pub async fn regenerate_webhook_token(
 }
 
 fn escape_csv(val: &str) -> String {
-    if val.contains(',') || val.contains('"') || val.contains('\n') || val.contains('\r') {
-        format!("\"{}\"", val.replace('"', "\"\""))
+    let safe = if matches!(val.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+        format!("'{}", val)
     } else {
         val.to_string()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 

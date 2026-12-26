@@ -11,6 +11,9 @@ export default defineConfig({
   reporter: process.env.CI ? [['list'], ['html', { open: 'never', outputFolder: 'playwright-report' }]] : 'list',
   use: {
     baseURL: process.env.BASE_URL || 'http://localhost:8080',
+    extraHTTPHeaders: {
+      Origin: process.env.BASE_URL || 'http://localhost:8080',
+    },
     trace: 'on-first-retry',
     headless: true,
   },

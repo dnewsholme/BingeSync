@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -71,12 +71,7 @@ static MEDIA_WRITEBACK_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync:
 
 pub fn get_writeback_client() -> &'static reqwest::Client {
     MEDIA_WRITEBACK_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .danger_accept_invalid_certs(true)
-            .pool_max_idle_per_host(10)
-            .build()
-            .unwrap_or_default()
+        crate::api::ssrf::build_integration_http_client(Duration::from_secs(15))
     })
 }
 
@@ -1404,14 +1399,6 @@ pub async fn fetch_plex_users_post_handler(
     fetch_plex_users_internal(&state, &auth, payload).await
 }
 
-pub async fn fetch_plex_users_get_handler(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Query(params): Query<FetchUsersParams>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    fetch_plex_users_internal(&state, &auth, params).await
-}
-
 async fn fetch_jellyfin_users_internal(
     state: &AppState,
     auth: &AuthUser,
@@ -1464,14 +1451,6 @@ pub async fn fetch_jellyfin_users_post_handler(
     Json(payload): Json<FetchUsersParams>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     fetch_jellyfin_users_internal(&state, &auth, payload).await
-}
-
-pub async fn fetch_jellyfin_users_get_handler(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Query(params): Query<FetchUsersParams>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    fetch_jellyfin_users_internal(&state, &auth, params).await
 }
 
 /// Fetch list of users from Emby server
@@ -1615,13 +1594,5 @@ pub async fn fetch_emby_users_post_handler(
     Json(payload): Json<FetchUsersParams>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     fetch_emby_users_internal(&state, &auth, payload).await
-}
-
-pub async fn fetch_emby_users_get_handler(
-    State(state): State<AppState>,
-    auth: AuthUser,
-    Query(params): Query<FetchUsersParams>,
-) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    fetch_emby_users_internal(&state, &auth, params).await
 }
 

@@ -2,14 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <script>
-    (function() {
-      var p = window.location.pathname;
-      if (!p.endsWith('/') && !p.includes('.')) {
-        window.location.replace(p + '/' + window.location.search + window.location.hash);
-      }
-    })();
-  </script>
+  <script src="./redirect.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>BingeSync - Self-Hosted Plex Scrobbler & Timeline</title>
   <meta name="description" content="Self-hosted Trakt alternative replicating watch history and timeline using per-user Plex webhooks and SQLite." />
@@ -138,7 +131,7 @@
             </div>
           </div>
 
-          <form id="form-setup-wizard" onsubmit="return false;">
+          <form id="form-setup-wizard">
             <!-- Step 1: Identity Provider Discovery -->
             <div id="setup-step-1" class="setup-step-pane active">
               <div class="form-group">
@@ -2582,7 +2575,7 @@
 
         <!-- Initial Form: Key Name -->
         <div id="api-key-create-step" class="modal-body" style="padding: 16px 20px;">
-          <form id="form-create-api-key" onsubmit="return false;">
+          <form id="form-create-api-key">
             <div class="form-group">
               <label for="input-api-key-name">Key Name / Description</label>
               <input type="text" id="input-api-key-name" class="form-control" placeholder="e.g. Home Assistant, Backup Script, CLI" required />

@@ -90,6 +90,10 @@ async fn sync_user_cache_once_with_client(state: &AppState, client: &Client) -> 
     }
 
     for (url, key) in tautulli_instances {
+        if let Err(e) = crate::api::ssrf::validate_integration_url(&url) {
+            tracing::warn!(error = %e, "Skipping invalid Tautulli URL during user cache sync");
+            continue;
+        }
         let mapped = crate::api::tautulli_import::sync_tautulli_users_cache(pool, &url, &key).await;
         total_synced += mapped.len();
     }
@@ -143,6 +147,10 @@ async fn sync_user_cache_once_with_client(state: &AppState, client: &Client) -> 
     }
 
     for (url, key) in emby_instances {
+        if let Err(e) = crate::api::ssrf::validate_integration_url(&url) {
+            tracing::warn!(error = %e, "Skipping invalid Emby URL during user cache sync");
+            continue;
+        }
         let users = crate::api::media_writeback::fetch_emby_users(&url, &key, pool).await.unwrap_or_default();
         total_synced += users.len();
     }
@@ -164,7 +172,14 @@ pub async fn sync_jellyfin_users_cache(
     url: &str,
     api_key: &str,
 ) -> usize {
-    let clean_url = url.trim().trim_end_matches('/');
+    let safe_url = match crate::api::ssrf::validate_integration_url(url) {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(error = %e, "Skipping invalid Jellyfin URL during user cache sync");
+            return 0;
+        }
+    };
+    let clean_url = safe_url.as_str().trim().trim_end_matches('/');
     let endpoint = format!("{}/Users", clean_url);
 
     let res = match client
@@ -176,7 +191,7 @@ pub async fn sync_jellyfin_users_cache(
     {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(endpoint = %endpoint, error = %e, "Failed to connect to Jellyfin for user sync");
+            tracing::warn!(error = %e.without_url(), "Failed to connect to Jellyfin for user sync");
             return 0;
         }
     };

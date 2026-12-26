@@ -39,7 +39,6 @@ pub struct AdminUserItem {
     pub display_name: String,
     pub role: String,
     pub preferred_username: Option<String>,
-    pub webhook_token: String,
     pub avatar_url: Option<String>,
     pub created_at: String,
     pub updated_at: String,

@@ -103,20 +103,31 @@ pub async fn sync_tautulli_all_users(state: &AppState) -> Result<(usize, usize, 
             continue;
         }
 
-        // Resolve Tautulli URL: user settings -> global db setting -> env var
-        let tautulli_url = match crate::api::user_settings::get_user_setting(pool, &u.id, "tautulli_url").await {
-            Some(url) if !url.trim().is_empty() => Some(url),
-            _ => match crate::api::settings::get_db_setting(pool, "tautulli_url").await {
-                Some(url) if !url.trim().is_empty() => Some(url),
-                _ => std::env::var("TAUTULLI_URL").ok().filter(|s| !s.trim().is_empty()),
-            },
-        };
-
-        let tautulli_api_key = match crate::api::user_settings::get_user_setting(pool, &u.id, "tautulli_api_key").await {
-            Some(key) if !key.trim().is_empty() => Some(key),
-            _ => match crate::api::settings::get_db_setting(pool, "tautulli_api_key").await {
-                Some(key) if !key.trim().is_empty() => Some(key),
-                _ => std::env::var("TAUTULLI_API_KEY").ok().filter(|s| !s.trim().is_empty()),
+        // Resolve Tautulli (url, api_key) atomically as a pair so user URLs never inherit admin/env API keys
+        let (tautulli_url, tautulli_api_key) = match crate::api::user_settings::get_user_setting(pool, &u.id, "tautulli_url")
+            .await
+            .filter(|url| !url.trim().is_empty())
+        {
+            Some(url) => {
+                let key = crate::api::user_settings::get_user_setting(pool, &u.id, "tautulli_api_key")
+                    .await
+                    .filter(|k| !k.trim().is_empty());
+                (Some(url), key)
+            }
+            None => match crate::api::settings::get_db_setting(pool, "tautulli_url")
+                .await
+                .filter(|url| !url.trim().is_empty())
+            {
+                Some(url) => {
+                    let key = crate::api::settings::get_db_setting(pool, "tautulli_api_key")
+                        .await
+                        .filter(|k| !k.trim().is_empty());
+                    (Some(url), key)
+                }
+                None => (
+                    std::env::var("TAUTULLI_URL").ok().filter(|s| !s.trim().is_empty()),
+                    std::env::var("TAUTULLI_API_KEY").ok().filter(|s| !s.trim().is_empty()),
+                ),
             },
         };
 
@@ -194,11 +205,12 @@ pub async fn sync_tautulli_all_users(state: &AppState) -> Result<(usize, usize, 
                 }
             }
             Err(e) => {
-                tracing::warn!(user_id = %u.id, error = %e, "Failed to fetch recent history from Tautulli");
+                let safe_err = crate::api::ssrf::redact_url_secrets(&e);
+                tracing::warn!(user_id = %u.id, error = %safe_err, "Failed to fetch recent history from Tautulli");
                 state.log_buffer.push(
                     "WARN",
                     "bingesync::tautulli",
-                    &format!("Failed to fetch Tautulli history for user {}: {}", u.email, e),
+                    &format!("Failed to fetch Tautulli history for user {}: {}", u.email, safe_err),
                 );
             }
         }

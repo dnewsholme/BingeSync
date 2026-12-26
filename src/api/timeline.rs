@@ -12,6 +12,12 @@ use crate::{
     models::{Scrobble, TimelineDay},
 };
 
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TimelineQuery {
     pub limit: Option<i64>,
@@ -80,8 +86,8 @@ pub async fn get_timeline(
     }
 
     if !search_filter.is_empty() && !is_missing_metadata_keyword {
-        let pattern = format!("%{}%", search_filter);
-        sql.push_str(" AND (title LIKE ? OR grandparent_title LIKE ? OR overview LIKE ? OR tags LIKE ? OR notes LIKE ? OR source LIKE ? OR source_user LIKE ? OR imported_from LIKE ? OR player_name LIKE ? OR device_name LIKE ? OR studio LIKE ? OR imdb_id LIKE ?)");
+        let pattern = format!("%{}%", escape_like(search_filter));
+        sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR grandparent_title LIKE ? ESCAPE '\\' OR overview LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR source LIKE ? ESCAPE '\\' OR source_user LIKE ? ESCAPE '\\' OR imported_from LIKE ? ESCAPE '\\' OR player_name LIKE ? ESCAPE '\\' OR device_name LIKE ? ESCAPE '\\' OR studio LIKE ? ESCAPE '\\' OR imdb_id LIKE ? ESCAPE '\\')");
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
@@ -97,21 +103,21 @@ pub async fn get_timeline(
     }
 
     if !date_filter.is_empty() {
-        let pattern = format!("{}%", date_filter);
-        sql.push_str(" AND (watched_at LIKE ? OR substr(watched_at, 1, 10) = ?)");
+        let pattern = format!("{}%", escape_like(date_filter));
+        sql.push_str(" AND (watched_at LIKE ? ESCAPE '\\' OR substr(watched_at, 1, 10) = ?)");
         bind_params.push(pattern);
         bind_params.push(date_filter.to_string());
     }
 
     if !genre_filter.is_empty() {
-        let pattern = format!("%{}%", genre_filter);
-        sql.push_str(" AND genres LIKE ?");
+        let pattern = format!("%{}%", escape_like(genre_filter));
+        sql.push_str(" AND genres LIKE ? ESCAPE '\\'");
         bind_params.push(pattern);
     }
 
     if !person_filter.is_empty() {
-        let pattern = format!("%{}%", person_filter);
-        sql.push_str(" AND (director LIKE ? OR directors LIKE ? OR cinematographer LIKE ? OR actors LIKE ?)");
+        let pattern = format!("%{}%", escape_like(person_filter));
+        sql.push_str(" AND (director LIKE ? ESCAPE '\\' OR directors LIKE ? ESCAPE '\\' OR cinematographer LIKE ? ESCAPE '\\' OR actors LIKE ? ESCAPE '\\')");
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
         bind_params.push(pattern.clone());
@@ -170,9 +176,10 @@ pub async fn get_timeline(
         .fetch_all(&state.pool)
         .await
         .map_err(|e| {
+            tracing::error!(error = %e, "Database error fetching timeline");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Database error fetching timeline: {}", e) })),
+                Json(serde_json::json!({ "error": "Internal database error" })),
             )
         })?;
 
@@ -290,9 +297,10 @@ pub async fn get_timeline_periods(
     .fetch_all(&state.pool)
     .await
     .map_err(|e| {
+        tracing::error!(error = %e, "Database error fetching timeline periods");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error fetching timeline periods: {}", e) })),
+            Json(serde_json::json!({ "error": "Internal database error" })),
         )
     })?;
 

@@ -36,7 +36,7 @@ use axum::{
 };
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::{auth::OidcClient, config::Config};
 
@@ -100,12 +100,7 @@ impl AppState {
             metadata_backfill_notify: Arc::new(tokio::sync::Notify::new()),
             version_check_notify: Arc::new(tokio::sync::Notify::new()),
             library_audit_notify: Arc::new(tokio::sync::Notify::new()),
-            http_client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(15))
-                .danger_accept_invalid_certs(true)
-                .pool_max_idle_per_host(10)
-                .build()
-                .unwrap_or_default(),
+            http_client: ssrf::build_integration_http_client(std::time::Duration::from_secs(15)),
         }
     }
 
@@ -304,25 +299,12 @@ pub async fn security_headers_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let is_https = req
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("https"))
-        .unwrap_or(false)
-        || req
-            .headers()
-            .get("x-forwarded-ssl")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.eq_ignore_ascii_case("on"))
-            .unwrap_or(false)
-        || req
-            .headers()
-            .get("cf-visitor")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.contains("\"scheme\":\"https\""))
-            .unwrap_or(false)
-        || req.uri().scheme_str().map(|s| s.eq_ignore_ascii_case("https")).unwrap_or(false);
+    let app_url = req
+        .extensions()
+        .get::<AppState>()
+        .map(|s| s.config.app_url.clone())
+        .unwrap_or_default();
+    let is_https = auth::is_https_request(req.headers(), &app_url, req.uri().scheme_str());
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -346,12 +328,14 @@ pub async fn security_headers_middleware(
         axum::http::header::HeaderName::from_static("cross-origin-opener-policy"),
         axum::http::HeaderValue::from_static("same-origin"),
     );
-    headers.insert(
-        axum::http::header::HeaderName::from_static("content-security-policy"),
-        axum::http::HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self' https://api.github.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com https://unpkg.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self';"
-        ),
-    );
+    if !headers.contains_key(axum::http::header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            axum::http::header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https: http:; connect-src 'self' https://api.github.com; object-src 'none'; frame-ancestors 'self'; base-uri 'self';"
+            ),
+        );
+    }
 
     if is_https {
         headers.insert(
@@ -363,7 +347,126 @@ pub async fn security_headers_middleware(
     resp
 }
 
-async fn healthz_handler(axum::extract::State(state): axum::extract::State<AppState>) -> impl axum::response::IntoResponse {
+pub async fn csrf_origin_check_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let method = req.method();
+    let is_state_changing = matches!(
+        *method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+
+    if !is_state_changing {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path();
+    if path.contains("/webhooks/")
+        || path.contains("/backchannel")
+        || path.contains("/setup/")
+        || path.contains("/auth/dev-login")
+    {
+        return next.run(req).await;
+    }
+
+    let headers = req.headers();
+    // Skip CSRF check for non-cookie API clients using Authorization or X-Api-Key
+    if headers.contains_key(axum::http::header::AUTHORIZATION)
+        || headers.contains_key("x-api-key")
+    {
+        return next.run(req).await;
+    }
+
+    // Only enforce when the request carries a bingesync_token session cookie
+    let has_session_cookie = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
+        .any(|pair| pair.trim().starts_with("bingesync_token="));
+
+    if !has_session_cookie {
+        return next.run(req).await;
+    }
+
+    // 1. Check Sec-Fetch-Site header
+    if let Some(sfs) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        let sfs_lower = sfs.trim().to_ascii_lowercase();
+        if sfs_lower == "same-origin" || sfs_lower == "none" {
+            return next.run(req).await;
+        }
+    }
+
+    // 2. Check Origin or Referer host matching Host or APP_URL origin
+    let request_host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+
+    let app_url_origin = req
+        .extensions()
+        .get::<AppState>()
+        .and_then(|s| url::Url::parse(&s.config.app_url).ok())
+        .map(|u| (u.origin().ascii_serialization(), u.host_str().map(|h| h.to_ascii_lowercase()), u.port_or_known_default()));
+
+    let candidate_url = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("null"))
+        .or_else(|| {
+            headers
+                .get(axum::http::header::REFERER)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+        });
+
+    if let Some(raw) = candidate_url {
+        if let Ok(parsed) = url::Url::parse(raw.trim()) {
+            let parsed_origin = parsed.origin().ascii_serialization();
+            let parsed_host_port = parsed.host_str().map(|h| {
+                let h_lower = h.to_ascii_lowercase();
+                match parsed.port() {
+                    Some(p) => format!("{}:{}", h_lower, p),
+                    None => h_lower,
+                }
+            });
+            let parsed_host = parsed.host_str().map(|h| h.to_ascii_lowercase());
+
+            if let Some(ref rh) = request_host {
+                if parsed_host_port.as_deref() == Some(rh.as_str())
+                    || parsed_host.as_deref() == Some(rh.as_str())
+                {
+                    return next.run(req).await;
+                }
+            }
+
+            if let Some((ref app_origin, _, _)) = app_url_origin {
+                if &parsed_origin == app_origin {
+                    return next.run(req).await;
+                }
+            }
+        }
+    }
+
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "CSRF protection rejected cross-origin state-changing request"
+        })),
+    )
+        .into_response()
+}
+
+pub async fn healthz_handler(axum::extract::State(state): axum::extract::State<AppState>) -> impl axum::response::IntoResponse {
     let db_ready = state.db_ready.load(std::sync::atomic::Ordering::Relaxed);
     let is_migrating = state.is_migrating.load(std::sync::atomic::Ordering::Relaxed);
     (
@@ -377,7 +480,7 @@ async fn healthz_handler(axum::extract::State(state): axum::extract::State<AppSt
     )
 }
 
-async fn livez_handler() -> impl axum::response::IntoResponse {
+pub async fn livez_handler() -> impl axum::response::IntoResponse {
     (
         axum::http::StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -386,7 +489,7 @@ async fn livez_handler() -> impl axum::response::IntoResponse {
     )
 }
 
-async fn readyz_handler(axum::extract::State(state): axum::extract::State<AppState>) -> impl axum::response::IntoResponse {
+pub async fn readyz_handler(axum::extract::State(state): axum::extract::State<AppState>) -> impl axum::response::IntoResponse {
     let db_ready = state.db_ready.load(std::sync::atomic::Ordering::Relaxed);
     if db_ready {
         (
@@ -409,8 +512,18 @@ async fn readyz_handler(axum::extract::State(state): axum::extract::State<AppSta
 }
 
 pub fn create_api_router(state: AppState) -> Router {
+    let mut allowed_origins: Vec<axum::http::HeaderValue> = Vec::new();
+    if let Ok(parsed) = url::Url::parse(&state.config.app_url) {
+        if let Ok(hv) = axum::http::HeaderValue::from_str(&parsed.origin().ascii_serialization()) {
+            allowed_origins.push(hv);
+        }
+    }
+    if state.config.dev_login_enabled {
+        allowed_origins.push(axum::http::HeaderValue::from_static("http://localhost:5173"));
+    }
+
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([
             axum::http::Method::GET,
             axum::http::Method::POST,
@@ -424,6 +537,12 @@ pub fn create_api_router(state: AppState) -> Router {
             axum::http::header::ACCEPT,
             axum::http::header::HeaderName::from_static("x-api-key"),
         ]);
+
+    let setup_routes = Router::new()
+        .route("/status", get(setup::get_setup_status_handler))
+        .route("/test-oidc", post(setup::test_oidc_discovery_handler))
+        .route("/save", post(setup::save_setup_handler))
+        .layer(axum::middleware::from_fn(rate_limit::setup_rate_limit_middleware));
 
     let auth_routes = Router::new()
         .route("/status", get(auth::get_auth_status))
@@ -456,7 +575,7 @@ pub fn create_api_router(state: AppState) -> Router {
             post(tautulli_import::import_tautulli_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
-        .route("/tautulli/users", get(tautulli_import::get_tautulli_users_handler))
+        .route("/tautulli/users", post(tautulli_import::get_tautulli_users_handler))
         .layer(axum::middleware::from_fn(rate_limit::import_rate_limit_middleware));
 
     Router::new()
@@ -465,10 +584,8 @@ pub fn create_api_router(state: AppState) -> Router {
         .route("/livez", get(livez_handler))
         .route("/readyz", get(readyz_handler))
         .route("/api/v1/health", get(healthz_handler))
-        // Initial First-Run Setup Flow
-        .route("/api/v1/setup/status", get(setup::get_setup_status_handler))
-        .route("/api/v1/setup/test-oidc", post(setup::test_oidc_discovery_handler))
-        .route("/api/v1/setup/save", post(setup::save_setup_handler))
+        // Initial First-Run Setup Flow with rate limiting
+        .nest("/api/v1/setup", setup_routes)
         // Auth with rate limiting
         .nest("/api/v1/auth", auth_routes)
         // Webhooks with rate limiting
@@ -507,9 +624,9 @@ pub fn create_api_router(state: AppState) -> Router {
         .route("/api/v1/user/settings/test-plex", post(media_writeback::test_plex_connection_handler))
         .route("/api/v1/user/settings/test-jellyfin", post(media_writeback::test_jellyfin_connection_handler))
         .route("/api/v1/user/settings/test-emby", post(media_writeback::test_emby_connection_handler))
-        .route("/api/v1/user/settings/plex/users", post(media_writeback::fetch_plex_users_post_handler).get(media_writeback::fetch_plex_users_get_handler))
-        .route("/api/v1/user/settings/jellyfin/users", post(media_writeback::fetch_jellyfin_users_post_handler).get(media_writeback::fetch_jellyfin_users_get_handler))
-        .route("/api/v1/user/settings/emby/users", post(media_writeback::fetch_emby_users_post_handler).get(media_writeback::fetch_emby_users_get_handler))
+        .route("/api/v1/user/settings/plex/users", post(media_writeback::fetch_plex_users_post_handler))
+        .route("/api/v1/user/settings/jellyfin/users", post(media_writeback::fetch_jellyfin_users_post_handler))
+        .route("/api/v1/user/settings/emby/users", post(media_writeback::fetch_emby_users_post_handler))
         .route("/api/v1/user/sync/writeback", post(media_writeback::trigger_writeback_handler))
         // Image cache (serves cached posters from disk)
         .route("/api/v1/images/{filename}", get(images::get_image_handler))
@@ -545,6 +662,7 @@ pub fn create_api_router(state: AppState) -> Router {
         .route("/docs", get(openapi::get_swagger_ui))
         .route("/swagger", get(openapi::get_swagger_ui))
         .layer(tower_http::compression::CompressionLayer::new())
+        .layer(axum::middleware::from_fn(csrf_origin_check_middleware))
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(cors)
         .layer(Extension(state.clone()))

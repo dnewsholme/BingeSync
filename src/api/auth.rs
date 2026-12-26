@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     api::{settings::get_db_setting, AppState},
-    auth::{create_jwt, AuthUser},
+    auth::{create_jwt_with_min_iat, verify_jwt, AuthUser},
     models::User,
 };
 
@@ -29,6 +29,51 @@ pub struct DevLoginRequest {
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub role: Option<String>,
+}
+
+pub fn is_https_request(headers: &HeaderMap, app_url: &str, scheme: Option<&str>) -> bool {
+    if app_url.trim().to_ascii_lowercase().starts_with("https://") {
+        return true;
+    }
+    if scheme
+        .map(|s| s.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or(s).trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if headers
+        .get("x-forwarded-ssl")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().eq_ignore_ascii_case("on"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if headers
+        .get("cf-visitor")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.contains("\"scheme\":\"https\""))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    false
+}
+
+fn cookie_base_path(base_path: &str) -> String {
+    if !base_path.is_empty() {
+        format!("{}/", base_path.trim_end_matches('/'))
+    } else {
+        "/".to_string()
+    }
 }
 
 pub async fn get_auth_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -76,13 +121,16 @@ pub async fn get_auth_status(State(state): State<AppState>) -> impl IntoResponse
         (user_count, setup_completed)
     };
 
-    let (user_count, setup_completed) = match tokio::time::timeout(std::time::Duration::from_millis(2000), db_lookup).await {
-        Ok(res) => res,
-        Err(_) => {
-            tracing::warn!("get_auth_status database query timed out, returning fallback status for aliveness check");
-            (1, true)
-        }
-    };
+    let (user_count, setup_completed) =
+        match tokio::time::timeout(std::time::Duration::from_millis(2000), db_lookup).await {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    "get_auth_status database query timed out, returning fallback status for aliveness check"
+                );
+                (1, true)
+            }
+        };
 
     let oidc_client = state.get_effective_oidc_client().await;
     let oidc_configured = oidc_client.is_some();
@@ -106,7 +154,11 @@ pub async fn get_auth_status(State(state): State<AppState>) -> impl IntoResponse
         .into_response()
 }
 
-pub async fn login_handler(State(state): State<AppState>) -> Result<Redirect, (StatusCode, Json<serde_json::Value>)> {
+pub async fn login_handler(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+) -> Result<(CookieJar, Redirect), (StatusCode, Json<serde_json::Value>)> {
     let oidc = state.get_effective_oidc_client().await.ok_or_else(|| {
         tracing::warn!("OIDC login attempted but OpenID Connect is not enabled or configured");
         (
@@ -115,47 +167,59 @@ pub async fn login_handler(State(state): State<AppState>) -> Result<Redirect, (S
         )
     })?;
 
-    let auth_url = oidc
-        .generate_auth_url(&state.pool)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to generate OIDC authorization URL");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Failed to generate auth URL: {}", e) })),
-            )
-        })?;
+    let (auth_url, state_token) = oidc.generate_auth_url(&state.pool).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to generate OIDC authorization URL");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Failed to initiate OIDC login" })),
+        )
+    })?;
+
+    let is_https = is_https_request(&headers, &state.config.app_url, None);
+    let cookie_path = cookie_base_path(&state.config.base_path);
+    let mut state_cookie_builder = Cookie::build(("oidc_state", state_token))
+        .path(cookie_path)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .max_age(time::Duration::seconds(600));
+    if is_https {
+        state_cookie_builder = state_cookie_builder.secure(true);
+    }
 
     tracing::info!("Redirecting user to OIDC identity provider authorization endpoint");
-    Ok(Redirect::temporary(&auth_url))
-}
-
-fn is_https_request(app_url: &str, headers: Option<&axum::http::HeaderMap>) -> bool {
-    if app_url.trim().to_lowercase().starts_with("https://") {
-        return true;
-    }
-    if let Some(h) = headers {
-        if let Some(proto) = h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
-            if proto.trim().eq_ignore_ascii_case("https") {
-                return true;
-            }
-        }
-    }
-    false
+    Ok((
+        jar.add(state_cookie_builder.build()),
+        Redirect::temporary(&auth_url),
+    ))
 }
 
 pub async fn callback_handler(
     State(state): State<AppState>,
     Query(query): Query<CallbackQuery>,
     jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
 ) -> Result<(CookieJar, Redirect), (StatusCode, Json<serde_json::Value>)> {
+    let is_https = is_https_request(&headers, &state.config.app_url, None);
+    let cookie_path = cookie_base_path(&state.config.base_path);
+
+    let clear_state_cookie = |jar: CookieJar| -> CookieJar {
+        let mut b = Cookie::build(("oidc_state", ""))
+            .path(cookie_path.clone())
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .max_age(time::Duration::seconds(0));
+        if is_https {
+            b = b.secure(true);
+        }
+        jar.add(b.build())
+    };
+
     if let Some(err) = query.error {
         let desc = query.error_description.unwrap_or_default();
         tracing::warn!(error = %err, description = %desc, "OIDC login callback received error from provider");
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("OIDC provider returned error: {} ({})", err, desc) })),
+            Json(serde_json::json!({ "error": "OIDC provider returned an authentication error" })),
         ));
     }
 
@@ -175,6 +239,18 @@ pub async fn callback_handler(
         )
     })?;
 
+    // Verify oidc_state cookie matches query state (CSRF / login fixation protection)
+    match jar.get("oidc_state").map(|c| c.value()) {
+        Some(cookie_state) if cookie_state == state_param => {}
+        _ => {
+            tracing::warn!("OIDC callback state cookie missing or does not match state parameter");
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid or missing OIDC state cookie" })),
+            ));
+        }
+    }
+
     let oidc = state.get_effective_oidc_client().await.ok_or_else(|| {
         tracing::error!("OIDC login callback invoked but client is not initialized");
         (
@@ -190,7 +266,7 @@ pub async fn callback_handler(
             tracing::warn!(error = %e, "OIDC authentication code exchange failed");
             (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": format!("OIDC authentication failed: {}", e) })),
+                Json(serde_json::json!({ "error": "OIDC authentication failed" })),
             )
         })?;
 
@@ -198,6 +274,8 @@ pub async fn callback_handler(
         .email
         .clone()
         .unwrap_or_else(|| format!("{}@oidc.local", user_info.sub));
+
+    let email_verified = user_info.email_verified == Some(true);
 
     let custom_admin_group = state.get_effective_oidc_admin_group().await;
     let is_admin = user_info.is_admin(custom_admin_group.as_deref());
@@ -229,7 +307,7 @@ pub async fn callback_handler(
         .or_else(|| user_info.preferred_username.clone())
         .unwrap_or_else(|| email.clone());
 
-    let user = get_or_create_user_with_sid(
+    let user = get_or_create_user_with_sid_inner(
         &state.pool,
         &email,
         &display_name,
@@ -238,14 +316,22 @@ pub async fn callback_handler(
         user_info.picture.as_deref(),
         user_info.preferred_username.as_deref(),
         is_admin,
+        email_verified,
     )
     .await
     .map_err(|e| {
-        tracing::error!(error = %e, email = %email, "Database error saving OIDC user");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error creating user: {}", e) })),
-        )
+        tracing::error!(error = %e, email = %email, "Database error saving or linking OIDC user");
+        if e.contains("account already linked") || e.contains("email_verified") {
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Account linking denied. Please contact an administrator." })),
+            )
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Internal authentication error" })),
+            )
+        }
     })?;
 
     tracing::info!(
@@ -258,21 +344,18 @@ pub async fn callback_handler(
         "User logged in via OpenID Connect"
     );
 
-    let token = create_jwt(&user.id, &user.email, &state.config.jwt_secret).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Token creation failed: {}", e) })),
-        )
-    })?;
+    let min_iat = user.sessions_revoked_at.map(|r| r + 1);
+    let token = create_jwt_with_min_iat(&user.id, &user.email, &state.config.jwt_secret, min_iat)
+        .map_err(|e| {
+            tracing::error!(error = %e, "Token creation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Token creation failed" })),
+            )
+        })?;
 
-    let is_https = is_https_request(&state.config.app_url, Some(&headers));
-    let cookie_path = if !state.config.base_path.is_empty() {
-        format!("{}/", state.config.base_path.trim_end_matches('/'))
-    } else {
-        "/".to_string()
-    };
     let mut cookie_builder = Cookie::build(("bingesync_token", token))
-        .path(cookie_path)
+        .path(cookie_path.clone())
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(time::Duration::days(30));
@@ -281,22 +364,24 @@ pub async fn callback_handler(
     }
     let cookie = cookie_builder.build();
 
-    let redirect_url = if !state.config.base_path.is_empty() {
-        format!("{}/", state.config.base_path.trim_end_matches('/'))
-    } else {
-        "/".to_string()
-    };
+    let jar = clear_state_cookie(jar).add(cookie);
+    let redirect_url = cookie_path;
 
-    Ok((jar.add(cookie), Redirect::temporary(&redirect_url)))
+    Ok((jar, Redirect::temporary(&redirect_url)))
 }
 
 pub async fn dev_login_handler(
     State(state): State<AppState>,
     jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     body: Option<Json<DevLoginRequest>>,
 ) -> Result<(CookieJar, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
-    if !state.config.dev_login_enabled {
+    let setup_completed = get_db_setting(&state.pool, "setup_completed")
+        .await
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
+    if !state.config.dev_login_enabled || state.is_oidc_enabled().await || setup_completed {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Dev login is disabled" })),
@@ -312,9 +397,7 @@ pub async fn dev_login_handler(
     let email = req
         .email
         .unwrap_or_else(|| "admin@bingesync.local".to_string());
-    let display_name = req
-        .display_name
-        .unwrap_or_else(|| "Demo User".to_string());
+    let display_name = req.display_name.unwrap_or_else(|| "Demo User".to_string());
 
     let is_admin = if let Some(ref r) = req.role {
         r.to_lowercase() == "admin"
@@ -322,21 +405,15 @@ pub async fn dev_login_handler(
         email.to_lowercase().contains("admin")
     };
 
-    let user = get_or_create_user(
-        &state.pool,
-        &email,
-        &display_name,
-        None,
-        None,
-        is_admin,
-    )
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Database error: {}", e) })),
-        )
-    })?;
+    let user = get_or_create_user(&state.pool, &email, &display_name, None, None, is_admin)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Database error during dev login");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Internal authentication error" })),
+            )
+        })?;
 
     tracing::info!(
         user_id = %user.id,
@@ -346,19 +423,18 @@ pub async fn dev_login_handler(
         "User logged in via dev login"
     );
 
-    let token = create_jwt(&user.id, &user.email, &state.config.jwt_secret).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Token creation failed: {}", e) })),
-        )
-    })?;
+    let min_iat = user.sessions_revoked_at.map(|r| r + 1);
+    let token = create_jwt_with_min_iat(&user.id, &user.email, &state.config.jwt_secret, min_iat)
+        .map_err(|e| {
+            tracing::error!(error = %e, "Token creation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Token creation failed" })),
+            )
+        })?;
 
-    let is_https = is_https_request(&state.config.app_url, Some(&headers));
-    let cookie_path = if !state.config.base_path.is_empty() {
-        format!("{}/", state.config.base_path.trim_end_matches('/'))
-    } else {
-        "/".to_string()
-    };
+    let is_https = is_https_request(&headers, &state.config.app_url, None);
+    let cookie_path = cookie_base_path(&state.config.base_path);
     let mut cookie_builder = Cookie::build(("bingesync_token", token.clone()))
         .path(cookie_path)
         .http_only(true)
@@ -389,9 +465,10 @@ pub async fn get_me_handler(
         .fetch_optional(&state.pool)
         .await
         .map_err(|e| {
+            tracing::error!(error = %e, "Database error fetching user profile");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Database error: {}", e) })),
+                Json(serde_json::json!({ "error": "Internal database error" })),
             )
         })?
         .ok_or_else(|| {
@@ -407,16 +484,46 @@ pub async fn get_me_handler(
 pub async fn logout_handler(
     State(state): State<AppState>,
     jar: CookieJar,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
 ) -> (CookieJar, Json<serde_json::Value>) {
-    let is_https = is_https_request(&state.config.app_url, Some(&headers));
-    let cookie_path = if !state.config.base_path.is_empty() {
-        format!("{}/", state.config.base_path.trim_end_matches('/'))
-    } else {
-        "/".to_string()
-    };
+    // If caller has a valid session JWT (cookie or Bearer), revoke all prior sessions for that user
+    let mut token: Option<String> = None;
+    if let Some(auth_str) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth_str.strip_prefix("Bearer ") {
+            let trimmed = bearer.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("bs_") {
+                token = Some(trimmed.to_string());
+            }
+        }
+    }
+    if token.is_none() {
+        if let Some(cookie) = jar.get("bingesync_token") {
+            let val = cookie.value().trim();
+            if !val.is_empty() {
+                token = Some(val.to_string());
+            }
+        }
+    }
+    if let Some(tok) = token {
+        if let Ok(claims) = verify_jwt(&tok, &state.config.jwt_secret) {
+            let now = Utc::now().timestamp();
+            let _ = sqlx::query(
+                "UPDATE users SET sessions_revoked_at = ?, updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(now)
+            .bind(&claims.sub)
+            .execute(&state.pool)
+            .await;
+        }
+    }
+
+    let is_https = is_https_request(&headers, &state.config.app_url, None);
+    let cookie_path = cookie_base_path(&state.config.base_path);
     let mut removal_builder = Cookie::build(("bingesync_token", ""))
-        .path(cookie_path.clone())
+        .path(cookie_path)
         .http_only(true)
         .same_site(SameSite::Lax)
         .max_age(time::Duration::seconds(0));
@@ -438,7 +545,10 @@ pub async fn logout_handler(
 
     tracing::info!("User logged out successfully");
 
-    (jar.add(removal_cookie).add(root_removal_cookie), Json(serde_json::json!({ "status": "logged_out" })))
+    (
+        jar.add(removal_cookie).add(root_removal_cookie),
+        Json(serde_json::json!({ "status": "logged_out" })),
+    )
 }
 
 pub async fn get_or_create_user(
@@ -450,7 +560,17 @@ pub async fn get_or_create_user(
     is_admin: bool,
 ) -> Result<User, sqlx::Error> {
     let pref = email.split('@').next();
-    get_or_create_user_with_sid(pool, email, display_name, oidc_sub, None, avatar_url, pref, is_admin).await
+    get_or_create_user_with_sid(
+        pool,
+        email,
+        display_name,
+        oidc_sub,
+        None,
+        avatar_url,
+        pref,
+        is_admin,
+    )
+    .await
 }
 
 pub async fn get_or_create_user_with_sid(
@@ -463,6 +583,33 @@ pub async fn get_or_create_user_with_sid(
     preferred_username: Option<&str>,
     is_admin: bool,
 ) -> Result<User, sqlx::Error> {
+    get_or_create_user_with_sid_inner(
+        pool,
+        email,
+        display_name,
+        oidc_sub,
+        oidc_sid,
+        avatar_url,
+        preferred_username,
+        is_admin,
+        true,
+    )
+    .await
+    .map_err(|e| sqlx::Error::Protocol(e))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_or_create_user_with_sid_inner(
+    pool: &sqlx::SqlitePool,
+    email: &str,
+    display_name: &str,
+    oidc_sub: Option<&str>,
+    oidc_sid: Option<&str>,
+    avatar_url: Option<&str>,
+    preferred_username: Option<&str>,
+    is_admin: bool,
+    email_verified: bool,
+) -> Result<User, String> {
     let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
         .fetch_one(pool)
         .await
@@ -476,23 +623,26 @@ pub async fn get_or_create_user_with_sid(
         if let Some(user) = sqlx::query_as::<_, User>("SELECT * FROM users WHERE oidc_sub = ?")
             .bind(sub)
             .fetch_optional(pool)
-            .await?
+            .await
+            .map_err(|e| e.to_string())?
         {
-            // Sync role, oidc_sid, preferred_username, and reset sessions_revoked_at on fresh login
+            // Preserve sessions_revoked_at; new JWTs will be minted with iat > sessions_revoked_at
             sqlx::query(
-                "UPDATE users SET role = ?, oidc_sid = COALESCE(?, oidc_sid), preferred_username = COALESCE(?, preferred_username), sessions_revoked_at = NULL, updated_at = datetime('now') WHERE id = ?"
+                "UPDATE users SET role = ?, oidc_sid = COALESCE(?, oidc_sid), preferred_username = COALESCE(?, preferred_username), updated_at = datetime('now') WHERE id = ?",
             )
             .bind(desired_role)
             .bind(oidc_sid)
             .bind(preferred_username)
             .bind(&user.id)
             .execute(pool)
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
 
             return sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
                 .bind(&user.id)
                 .fetch_one(pool)
-                .await;
+                .await
+                .map_err(|e| e.to_string());
         }
     }
 
@@ -500,11 +650,29 @@ pub async fn get_or_create_user_with_sid(
     if let Some(user) = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = ?")
         .bind(email)
         .fetch_optional(pool)
-        .await?
+        .await
+        .map_err(|e| e.to_string())?
     {
+        if oidc_sub.is_some() {
+            // Reject login if matched user already has a different oidc_sub
+            if user.oidc_sub.is_some() {
+                return Err(
+                    "Refusing to link OIDC login: account already linked to a different subject"
+                        .to_string(),
+                );
+            }
+            // Require email_verified == true before linking an unlinked account by email
+            if !email_verified {
+                return Err(
+                    "Refusing to link OIDC login by email without email_verified=true".to_string(),
+                );
+            }
+        }
+
         let role_to_set = if is_admin { "admin" } else { &user.role };
+        // Preserve sessions_revoked_at; only link oidc_sub when currently NULL
         sqlx::query(
-            "UPDATE users SET oidc_sub = COALESCE(oidc_sub, ?), oidc_sid = COALESCE(?, oidc_sid), preferred_username = COALESCE(?, preferred_username), role = ?, sessions_revoked_at = NULL, updated_at = datetime('now') WHERE id = ?"
+            "UPDATE users SET oidc_sub = COALESCE(oidc_sub, ?), oidc_sid = COALESCE(?, oidc_sid), preferred_username = COALESCE(?, preferred_username), role = ?, updated_at = datetime('now') WHERE id = ?",
         )
         .bind(oidc_sub)
         .bind(oidc_sid)
@@ -512,12 +680,14 @@ pub async fn get_or_create_user_with_sid(
         .bind(role_to_set)
         .bind(&user.id)
         .execute(pool)
-        .await?;
+        .await
+        .map_err(|e| e.to_string())?;
 
         return sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
             .bind(&user.id)
             .fetch_one(pool)
-            .await;
+            .await
+            .map_err(|e| e.to_string());
     }
 
     // 3. Create new user with unique webhook_token, preferred_username, and role
@@ -543,12 +713,14 @@ pub async fn get_or_create_user_with_sid(
     .bind(&now)
     .bind(&now)
     .execute(pool)
-    .await?;
+    .await
+    .map_err(|e| e.to_string())?;
 
     let user: User = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = ?")
         .bind(&user_id)
         .fetch_one(pool)
-        .await?;
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(user)
 }
@@ -557,7 +729,11 @@ pub async fn backchannel_logout_handler(
     State(state): State<AppState>,
     _headers: HeaderMap,
     body: axum::body::Bytes,
-) -> (StatusCode, [(header::HeaderName, &'static str); 2], Json<serde_json::Value>) {
+) -> (
+    StatusCode,
+    [(header::HeaderName, &'static str); 2],
+    Json<serde_json::Value>,
+) {
     let response_headers = [
         (header::CACHE_CONTROL, "no-cache, no-store"),
         (header::PRAGMA, "no-cache"),
@@ -640,7 +816,7 @@ pub async fn backchannel_logout_handler(
     // Invalidate sessions matching sub
     if let Some(ref sub) = claims.sub {
         let users: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, email FROM users WHERE oidc_sub = ? OR email = ? OR id = ?"
+            "SELECT id, email FROM users WHERE oidc_sub = ? OR email = ? OR id = ?",
         )
         .bind(sub)
         .bind(sub)
@@ -656,11 +832,13 @@ pub async fn backchannel_logout_handler(
                 .execute(&state.pool)
                 .await;
 
-            let _ = sqlx::query("UPDATE users SET sessions_revoked_at = ?, updated_at = datetime('now') WHERE id = ?")
-                .bind(now)
-                .bind(&user_id)
-                .execute(&state.pool)
-                .await;
+            let _ = sqlx::query(
+                "UPDATE users SET sessions_revoked_at = ?, updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(now)
+            .bind(&user_id)
+            .execute(&state.pool)
+            .await;
 
             tracing::info!(user_id = %user_id, email = %email, oidc_sub = %sub, "OIDC backchannel logout: user access revoked and sessions terminated");
         }
@@ -668,13 +846,12 @@ pub async fn backchannel_logout_handler(
 
     // Invalidate sessions matching sid
     if let Some(ref sid) = claims.sid {
-        let users: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, email FROM users WHERE oidc_sid = ?"
-        )
-        .bind(sid)
-        .fetch_all(&state.pool)
-        .await
-        .unwrap_or_default();
+        let users: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, email FROM users WHERE oidc_sid = ?")
+                .bind(sid)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default();
 
         for (user_id, email) in users {
             revoked_count += 1;
@@ -683,11 +860,13 @@ pub async fn backchannel_logout_handler(
                 .execute(&state.pool)
                 .await;
 
-            let _ = sqlx::query("UPDATE users SET sessions_revoked_at = ?, updated_at = datetime('now') WHERE id = ?")
-                .bind(now)
-                .bind(&user_id)
-                .execute(&state.pool)
-                .await;
+            let _ = sqlx::query(
+                "UPDATE users SET sessions_revoked_at = ?, updated_at = datetime('now') WHERE id = ?",
+            )
+            .bind(now)
+            .bind(&user_id)
+            .execute(&state.pool)
+            .await;
 
             tracing::info!(user_id = %user_id, email = %email, oidc_sid = %sid, "OIDC backchannel logout: session terminated by sid");
         }

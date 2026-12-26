@@ -68,8 +68,9 @@ impl TmdbClient {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(endpoint = %endpoint, query = %query, error = %e, "Failed to send search request to TMDB");
-                format!("Failed to send search request to TMDB: {}", e)
+                let err = e.without_url();
+                tracing::warn!(endpoint = %endpoint, query = %query, error = %err, "Failed to send search request to TMDB");
+                format!("Failed to send search request to TMDB: {}", err)
             })?;
 
         if !resp.status().is_success() {
@@ -265,6 +266,9 @@ impl TmdbClient {
             .or_else(|| movie_id.strip_prefix("series-"))
             .unwrap_or(movie_id)
             .trim();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid TMDB movie ID".to_string());
+        }
 
         tracing::info!(movie_id = %clean_id, "Fetching movie details from TMDB");
         let url = format!("{}/movie/{}", self.base_url, clean_id);
@@ -276,8 +280,9 @@ impl TmdbClient {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(movie_id = %clean_id, error = %e, "Failed to fetch TMDB movie details");
-                format!("Failed to fetch TMDB movie details: {}", e)
+                let err = e.without_url();
+                tracing::warn!(movie_id = %clean_id, error = %err, "Failed to fetch TMDB movie details");
+                format!("Failed to fetch TMDB movie details: {}", err)
             })?;
 
         if !resp.status().is_success() {
@@ -301,6 +306,9 @@ impl TmdbClient {
             .or_else(|| series_id.strip_prefix("movie-"))
             .unwrap_or(series_id)
             .trim();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid TMDB series ID".to_string());
+        }
 
         tracing::info!(series_id = %clean_id, "Fetching series details from TMDB");
         let url = format!("{}/tv/{}", self.base_url, clean_id);
@@ -312,8 +320,9 @@ impl TmdbClient {
             .send()
             .await
             .map_err(|e| {
-                tracing::warn!(series_id = %clean_id, error = %e, "Failed to fetch TMDB tv details");
-                format!("Failed to fetch TMDB tv details: {}", e)
+                let err = e.without_url();
+                tracing::warn!(series_id = %clean_id, error = %err, "Failed to fetch TMDB tv details");
+                format!("Failed to fetch TMDB tv details: {}", err)
             })?;
 
         if !resp.status().is_success() {

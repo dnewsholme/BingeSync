@@ -1016,7 +1016,7 @@ pub async fn get_swagger_ui() -> impl IntoResponse {
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.18.2/swagger-ui.css" integrity="sha384-rcbEi6xgdPk0iWkAQzT2F3FeBJXdG+ydrawGlfHAFIZG7wU6aKbQaRewysYpmrlW" crossorigin="anonymous" />
   <style>
     :root {
       --bg-base: #0a0f1d;
@@ -1231,8 +1231,8 @@ pub async fn get_swagger_ui() -> impl IntoResponse {
     <pre id="fallback-json" style="background:#080c14;padding:16px;border-radius:6px;overflow-x:auto;max-height:600px;font-family:monospace;font-size:0.85rem;color:#38bdf8;"></pre>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js" onerror="handleSwaggerLoadFallback()"></script>
-  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-standalone-preset.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.18.2/swagger-ui-bundle.js" integrity="sha384-NXtFPpN61oWCuN4D42K6Zd5Rt2+uxeIT36R7kpXBuY9tLnZorzrJ4ykpqwJfgjpZ" crossorigin="anonymous" onerror="handleSwaggerLoadError()"></script>
+  <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.18.2/swagger-ui-standalone-preset.js" integrity="sha384-qr68CD0cvHa88PmVu7e1a58Ego4qvKtcvcLdS2a8Mo5zILI01gyIV9jVwJk7X2NU" crossorigin="anonymous"></script>
   <script>
     function getApiSpecUrl() {
       var loc = window.location;
@@ -1279,32 +1279,8 @@ pub async fn get_swagger_ui() -> impl IntoResponse {
           validatorUrl: null
         });
       } else {
-        handleSwaggerLoadFallback();
+        handleSwaggerLoadError();
       }
-    }
-
-    var _hasTriedCdnjs = false;
-    function handleSwaggerLoadFallback() {
-      if (!_hasTriedCdnjs) {
-        _hasTriedCdnjs = true;
-        // Try fallback CDN (cdnjs)
-        var s1 = document.createElement('script');
-        s1.src = 'https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/5.18.2/swagger-ui-bundle.min.js';
-        var s2 = document.createElement('script');
-        s2.src = 'https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/5.18.2/swagger-ui-standalone-preset.min.js';
-        s1.onload = function() {
-          if (typeof SwaggerUIBundle !== 'undefined') {
-            initSwagger();
-          } else {
-            handleSwaggerLoadError();
-          }
-        };
-        s1.onerror = handleSwaggerLoadError;
-        document.head.appendChild(s1);
-        document.head.appendChild(s2);
-        return;
-      }
-      handleSwaggerLoadError();
     }
 
     function handleSwaggerLoadError() {
@@ -1337,5 +1313,11 @@ pub async fn get_swagger_ui() -> impl IntoResponse {
 </html>
 "###;
 
-    Html(html)
+    (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self';",
+        )],
+        Html(html),
+    )
 }

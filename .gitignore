@@ -14,3 +14,7 @@ trakt-export-*.zip
 data/images/
 images/
 .kube/*
+__pycache__/
+*.pyc
+backup/
+data/

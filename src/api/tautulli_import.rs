@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{api::AppState, auth::AuthUser};
 
 #[derive(Debug, Deserialize)]
-pub struct TautulliUsersQuery {
+pub struct TautulliUsersRequest {
     pub url: Option<String>,
     pub api_key: Option<String>,
 }
@@ -56,7 +56,7 @@ pub struct TautulliWatchItem {
 pub async fn get_tautulli_users_handler(
     State(state): State<AppState>,
     auth: AuthUser,
-    Query(query): Query<TautulliUsersQuery>,
+    Json(query): Json<TautulliUsersRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let url = match query.url.filter(|s| !s.trim().is_empty()) {
         Some(u) => u,
@@ -97,15 +97,7 @@ pub async fn get_tautulli_users_handler(
         },
     };
 
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("HTTP client error: {}", e) })),
-            )
-        })?;
+    let client = crate::api::ssrf::build_integration_http_client(std::time::Duration::from_secs(10));
 
     let (_endpoint, json_val) = fetch_tautulli_users_data(&client, &url, &api_key).await?;
 
@@ -152,10 +144,10 @@ pub async fn get_tautulli_users_handler(
 
 /// Helper to sync Tautulli users into plex_user_cache table
 pub async fn sync_tautulli_users_cache(pool: &sqlx::SqlitePool, url: &str, api_key: &str) -> Vec<(String, String)> {
-    let client = match Client::builder().timeout(std::time::Duration::from_secs(5)).build() {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+    if crate::api::ssrf::validate_integration_url(url).is_err() {
+        return Vec::new();
+    }
+    let client = crate::api::ssrf::build_integration_http_client(std::time::Duration::from_secs(5));
     let (_endpoint, json_val) = match fetch_tautulli_users_data(&client, url, api_key).await {
         Ok(res) => res,
         Err(_) => return Vec::new(),
@@ -433,13 +425,15 @@ pub async fn insert_tautulli_watch_items(
         }
     }
 
+    const CHUNK_SIZE: usize = 500;
     let mut imported_count = 0;
     let mut skipped_count = 0;
     let now = chrono::Utc::now().to_rfc3339();
 
-    let mut tx = pool.begin().await?;
+    for chunk in items.chunks(CHUNK_SIZE) {
+        let mut tx = pool.begin().await?;
 
-    for item in items {
+        for item in chunk {
         let day_prefix = if item.watched_at.len() >= 10 { &item.watched_at[..10] } else { "" };
         let is_episode = item.media_type == "episode";
 
@@ -580,15 +574,17 @@ pub async fn insert_tautulli_watch_items(
                     buf.push(
                         "ERROR",
                         "bingesync::tautulli",
-                        &format!("Failed to insert scrobble '{}': {}", item.title, e),
+                        &format!("Failed to insert scrobble '{}'", item.title),
                     );
                 }
                 return Err(e);
             }
         }
+        }
+
+        tx.commit().await?;
     }
 
-    tx.commit().await?;
     Ok((imported_count, skipped_count))
 }
 
@@ -598,7 +594,13 @@ async fn fetch_tautulli_users_data(
     raw_url: &str,
     api_key: &str,
 ) -> Result<(String, serde_json::Value), (StatusCode, Json<serde_json::Value>)> {
-    let base = raw_url.trim().trim_end_matches('/');
+    let safe_url = crate::api::ssrf::validate_integration_url(raw_url).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Invalid Tautulli URL: {}", e) })),
+        )
+    })?;
+    let base = safe_url.as_str().trim().trim_end_matches('/');
     let endpoint = if base.ends_with("/api/v2") {
         base.to_string()
     } else if base.ends_with("/api") {
@@ -607,20 +609,19 @@ async fn fetch_tautulli_users_data(
         format!("{}/api/v2", base)
     };
 
-    let target_url = if endpoint.contains('?') {
-        format!("{}&apikey={}&cmd=get_users", endpoint, api_key.trim())
-    } else {
-        format!("{}?apikey={}&cmd=get_users", endpoint, api_key.trim())
-    };
-
-    let resp = client.get(&target_url).send().await.map_err(|e| {
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "error": format!("Failed to connect to Tautulli at {}: {}", endpoint, e)
-            })),
-        )
-    })?;
+    let resp = client
+        .get(&endpoint)
+        .query(&[("apikey", api_key.trim()), ("cmd", "get_users")])
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": format!("Failed to connect to Tautulli: {}", e.without_url())
+                })),
+            )
+        })?;
 
     let status = resp.status();
     if status.is_success() {
@@ -628,7 +629,7 @@ async fn fetch_tautulli_users_data(
             (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
-                    "error": format!("Failed to parse Tautulli response JSON from {}: {}", endpoint, e)
+                    "error": format!("Failed to parse Tautulli response JSON: {}", e)
                 })),
             )
         })?;
@@ -648,11 +649,10 @@ async fn fetch_tautulli_users_data(
         return Ok((endpoint, json_val));
     }
 
-    let body = resp.text().await.unwrap_or_default();
     Err((
         StatusCode::BAD_GATEWAY,
         Json(serde_json::json!({
-            "error": format!("Tautulli server responded with status {}: {}", status, body.chars().take(200).collect::<String>())
+            "error": format!("Tautulli server responded with status {}", status)
         })),
     ))
 }
@@ -673,10 +673,8 @@ pub async fn fetch_recent_tautulli_history(
     username: &str,
     limit: usize,
 ) -> Result<Vec<TautulliWatchItem>, String> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
+    crate::api::ssrf::validate_integration_url(url)?;
+    let client = crate::api::ssrf::build_integration_http_client(std::time::Duration::from_secs(30));
 
     let endpoint = resolve_tautulli_api_endpoint(&client, url, api_key)
         .await
@@ -684,16 +682,19 @@ pub async fn fetch_recent_tautulli_history(
             json_val.get("error").and_then(|s| s.as_str()).unwrap_or("Failed to resolve Tautulli endpoint").to_string()
         })?;
 
-    let encoded_username: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
-    let target_url = format!(
-        "{}?apikey={}&cmd=get_history&user={}&length={}&start=0",
-        endpoint,
-        api_key.trim(),
-        encoded_username,
-        limit
-    );
-
-    let resp = client.get(&target_url).send().await.map_err(|e| format!("Failed to connect to Tautulli: {}", e))?;
+    let limit_str = limit.to_string();
+    let resp = client
+        .get(&endpoint)
+        .query(&[
+            ("apikey", api_key.trim()),
+            ("cmd", "get_history"),
+            ("user", username),
+            ("length", limit_str.as_str()),
+            ("start", "0"),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Failed to connect to Tautulli: {}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("Tautulli returned error status: {}", resp.status()));
     }
@@ -719,44 +720,46 @@ pub async fn fetch_recent_tautulli_history(
     Ok(items)
 }
 
-/// Fetch history pages from Tautulli API until exhausted
+/// Fetch history pages from Tautulli API until exhausted (capped at 100 pages / 100,000 rows)
 async fn fetch_all_tautulli_history(
     url: &str,
     api_key: &str,
     username: &str,
 ) -> Result<Vec<TautulliWatchItem>, (StatusCode, Json<serde_json::Value>)> {
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("HTTP client error: {}", e) })),
-            )
-        })?;
+    crate::api::ssrf::validate_integration_url(url).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Invalid Tautulli URL: {}", e) })),
+        )
+    })?;
+    let client = crate::api::ssrf::build_integration_http_client(std::time::Duration::from_secs(30));
 
     let endpoint = resolve_tautulli_api_endpoint(&client, url, api_key).await?;
     let mut all_items: Vec<TautulliWatchItem> = Vec::new();
     let page_size = 1000;
+    let max_pages = 100;
     let mut start = 0;
 
-    loop {
-        let encoded_username: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
-        let target_url = format!(
-            "{}?apikey={}&cmd=get_history&user={}&length={}&start={}",
-            endpoint,
-            api_key.trim(),
-            encoded_username,
-            page_size,
-            start
-        );
-
-        let resp = client.get(&target_url).send().await.map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": format!("Failed to query Tautulli history: {}", e) })),
-            )
-        })?;
+    for _page in 0..max_pages {
+        let length_str = page_size.to_string();
+        let start_str = start.to_string();
+        let resp = client
+            .get(&endpoint)
+            .query(&[
+                ("apikey", api_key.trim()),
+                ("cmd", "get_history"),
+                ("user", username),
+                ("length", length_str.as_str()),
+                ("start", start_str.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({ "error": format!("Failed to query Tautulli history: {}", e.without_url()) })),
+                )
+            })?;
 
         if !resp.status().is_success() {
             return Err((

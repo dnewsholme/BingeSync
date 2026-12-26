@@ -17,12 +17,25 @@ pub struct Claims {
 }
 
 pub fn create_jwt(user_id: &str, email: &str, secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = chrono::Utc::now().timestamp() as usize;
+    create_jwt_with_min_iat(user_id, email, secret, None)
+}
+
+pub fn create_jwt_with_min_iat(
+    user_id: &str,
+    email: &str,
+    secret: &str,
+    min_iat: Option<i64>,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    let now = chrono::Utc::now().timestamp();
+    let iat = match min_iat {
+        Some(m) => now.max(m),
+        None => now,
+    } as usize;
     let claims = Claims {
         sub: user_id.to_string(),
         email: email.to_string(),
-        iat: now,
-        exp: now + 30 * 24 * 3600, // 30 days
+        iat,
+        exp: iat + 30 * 24 * 3600, // 30 days
     };
 
     let encoding_key = EncodingKey::from_secret(secret.as_bytes())?;
@@ -139,18 +152,7 @@ where
             }
         }
 
-        // 3. Try query parameter ?api_key=<key>
-        if let Some(query) = parts.uri.query() {
-            for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
-                if key.eq_ignore_ascii_case("api_key") {
-                    if let Some(auth_user) = validate_api_key(&app_state.pool, &val).await {
-                        return Ok(auth_user);
-                    }
-                }
-            }
-        }
-
-        // 4. Try Cookie if header not found
+        // 3. Try Cookie if header not found
         if token.is_none() {
             let Ok(jar) = CookieJar::from_request_parts(parts, state).await;
             if let Some(cookie) = jar.get("bingesync_token") {
@@ -192,9 +194,10 @@ where
         .fetch_optional(&app_state.pool)
         .await
         .map_err(|e| {
+            tracing::error!(error = %e, "Database error validating user");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Database error validating user: {}", e) })),
+                Json(serde_json::json!({ "error": "Internal authentication error" })),
             )
                 .into_response()
         })?;

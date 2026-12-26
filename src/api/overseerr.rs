@@ -24,14 +24,14 @@ pub struct OverseerrStatusResponse {
 async fn get_effective_overseerr_creds(
     state: &AppState,
     user_id: &str,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, bool) {
     // 1. Check user personal settings first
     let user_url = crate::api::user_settings::get_user_setting(&state.pool, user_id, "overseerr_url").await;
     let user_key = crate::api::user_settings::get_user_setting(&state.pool, user_id, "overseerr_api_key").await;
 
     if let (Some(u), Some(k)) = (user_url, user_key) {
         if !u.trim().is_empty() && !k.trim().is_empty() {
-            return (Some(u.trim().to_string()), Some(k.trim().to_string()));
+            return (Some(u.trim().to_string()), Some(k.trim().to_string()), false);
         }
     }
 
@@ -41,11 +41,11 @@ async fn get_effective_overseerr_creds(
 
     if let (Some(u), Some(k)) = (admin_url, admin_key) {
         if !u.trim().is_empty() && !k.trim().is_empty() {
-            return (Some(u.trim().to_string()), Some(k.trim().to_string()));
+            return (Some(u.trim().to_string()), Some(k.trim().to_string()), true);
         }
     }
 
-    (None, None)
+    (None, None, false)
 }
 
 /// GET /api/v1/integrations/overseerr/status
@@ -53,11 +53,16 @@ pub async fn get_overseerr_status_handler(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let (url, key) = get_effective_overseerr_creds(&state, &auth.user_id).await;
+    let (url, key, is_admin_fallback) = get_effective_overseerr_creds(&state, &auth.user_id).await;
     let configured = url.is_some() && key.is_some();
+    let exposed_url = if is_admin_fallback && auth.role != "admin" {
+        None
+    } else {
+        url
+    };
     Ok(Json(serde_json::json!({
         "configured": configured,
-        "overseerr_url": url,
+        "overseerr_url": exposed_url,
     })))
 }
 
@@ -67,7 +72,7 @@ pub async fn request_overseerr_media_handler(
     auth: AuthUser,
     Json(payload): Json<OverseerrRequestPayload>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let (url, key) = get_effective_overseerr_creds(&state, &auth.user_id).await;
+    let (url, key, _is_admin_fallback) = get_effective_overseerr_creds(&state, &auth.user_id).await;
     let overseerr_url = match url {
         Some(u) if !u.trim().is_empty() => u,
         _ => return Err((

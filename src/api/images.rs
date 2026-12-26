@@ -7,32 +7,88 @@ use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path as FilePath, time::Duration};
 
-use crate::api::AppState;
+use crate::{api::AppState, auth::AuthUser};
+
+fn is_allowed_image_extension(filename: &str) -> bool {
+    let ext = FilePath::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("jpg") | Some("jpeg") | Some("png") | Some("webp"))
+}
+
+fn has_valid_image_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    // JPEG: FF D8 FF
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    // PNG: 89 50 4E 47
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        return true;
+    }
+    // WebP: RIFF....WEBP
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    // GIF: GIF8
+    if bytes.starts_with(b"GIF8") {
+        return true;
+    }
+    false
+}
 
 /// Serves cached media poster images directly from disk.
 /// Images are stored on disk rather than in the database for optimal database performance and memory efficiency.
 pub async fn get_image_handler(
     State(state): State<AppState>,
+    _auth: AuthUser,
     Path(filename): Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, &'static str)> {
     // Sanitize filename to prevent directory traversal
-    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+        || filename.contains('\0')
+    {
         return Err((StatusCode::BAD_REQUEST, "Invalid image filename"));
     }
 
-    let file_path = FilePath::new(&state.config.image_cache_dir).join(&filename);
-    if !file_path.exists() {
-        return Err((StatusCode::NOT_FOUND, "Image not found"));
+    if !is_allowed_image_extension(&filename) {
+        return Err((StatusCode::BAD_REQUEST, "Unsupported image file extension"));
     }
 
-    let bytes = tokio::fs::read(&file_path).await.map_err(|_| {
+    let base_dir = FilePath::new(&state.config.image_cache_dir);
+    let file_path = base_dir.join(&filename);
+
+    let sym_meta = tokio::fs::symlink_metadata(&file_path).await.map_err(|_| {
+        (StatusCode::NOT_FOUND, "Image not found")
+    })?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "Invalid image file"));
+    }
+
+    let canonical_base = tokio::fs::canonicalize(base_dir).await.map_err(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "Image cache unavailable")
+    })?;
+    let canonical_file = tokio::fs::canonicalize(&file_path).await.map_err(|_| {
+        (StatusCode::NOT_FOUND, "Image not found")
+    })?;
+    if !canonical_file.starts_with(&canonical_base) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid image path"));
+    }
+
+    let bytes = tokio::fs::read(&canonical_file).await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to read image file",
         )
     })?;
 
-    let mime = mime_guess::from_path(&file_path)
+    let mime = mime_guess::from_path(&canonical_file)
         .first_or_octet_stream()
         .to_string();
 
@@ -41,7 +97,7 @@ pub async fn get_image_handler(
             (axum::http::header::CONTENT_TYPE, mime),
             (
                 axum::http::header::CACHE_CONTROL,
-                "public, max-age=31536000, immutable".to_string(),
+                "private, max-age=31536000, immutable".to_string(),
             ),
         ],
         bytes,
@@ -121,6 +177,7 @@ pub async fn process_missing_images_once(state: &AppState) -> usize {
 
 #[derive(sqlx::FromRow, Debug)]
 struct MissingImageItem {
+    pub user_id: String,
     pub media_type: String,
     pub title: String,
     pub grandparent_title: Option<String>,
@@ -136,7 +193,7 @@ async fn process_missing_images_batch(
 ) -> usize {
     let rows = match sqlx::query_as::<_, MissingImageItem>(
         r#"
-        SELECT media_type, title, grandparent_title, year, guid, thumb_url
+        SELECT user_id, media_type, title, grandparent_title, year, guid, thumb_url
         FROM scrobbles
         WHERE thumb_url IS NULL
            OR thumb_url = ''
@@ -186,7 +243,7 @@ async fn process_missing_images_batch(
             continue;
         }
 
-        // Generate deterministic filename on disk
+        // Generate deterministic shared filename on disk for trusted provider results
         let mut hasher = Sha256::new();
         hasher.update(cache_key.as_bytes());
         let hash_hex = format!("{:x}", hasher.finalize());
@@ -199,9 +256,9 @@ async fn process_missing_images_batch(
         let dest_path = FilePath::new(&state.config.image_cache_dir).join(&filename);
         let served_url = format!("/api/v1/images/{}", filename);
 
-        // If file already exists on disk (cached earlier or by another scrobble), update DB immediately
+        // If shared file already exists on disk (cached earlier from trusted provider), update DB immediately
         if dest_path.exists() {
-            update_scrobbles_thumb(state, is_episode, display_name, &served_url).await;
+            update_scrobbles_thumb(state, &item.user_id, is_episode, display_name, &served_url).await;
             processed_count += 1;
             continue;
         }
@@ -219,33 +276,54 @@ async fn process_missing_images_batch(
             }
         });
 
-        // If the scrobble already has an external http(s) poster URL (e.g. from TVDB/TMDB),
-        // cache it directly to disk first before falling back to provider search.
+        // If the scrobble already has an external http(s) poster URL (e.g. from TVDB/TMDB or user-supplied),
+        // validate it as a public URL and cache it to a user-scoped filename so one user cannot poison another's poster.
         let external_thumb = item
             .thumb_url
             .as_deref()
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
         let mut cached_from_existing = false;
         if let Some(ext_url) = external_thumb {
-            match download_and_save_image(client, ext_url, &dest_path).await {
-                Ok(_) => {
-                    update_scrobbles_thumb(state, is_episode, display_name, &served_url).await;
-                    processed_count += 1;
-                    cached_from_existing = true;
-                    tracing::info!(
-                        media = %display_name,
-                        file = %filename,
-                        source = %ext_url,
-                        "Cached external poster URL to disk"
-                    );
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        media = %display_name,
-                        source = %ext_url,
-                        error = %e,
-                        "Failed to cache existing external poster URL; falling back to provider search"
-                    );
+            let mut user_hasher = Sha256::new();
+            user_hasher.update(item.user_id.as_bytes());
+            user_hasher.update(b":");
+            user_hasher.update(cache_key.as_bytes());
+            let user_hash_hex = format!("{:x}", user_hasher.finalize());
+            let user_short_hash = &user_hash_hex[..16];
+            let user_filename = format!(
+                "{}_{}_{}.jpg",
+                if is_episode { "show" } else { "movie" },
+                "u",
+                user_short_hash
+            );
+            let user_dest_path = FilePath::new(&state.config.image_cache_dir).join(&user_filename);
+            let user_served_url = format!("/api/v1/images/{}", user_filename);
+
+            if user_dest_path.exists() {
+                update_scrobbles_thumb(state, &item.user_id, is_episode, display_name, &user_served_url).await;
+                processed_count += 1;
+                cached_from_existing = true;
+            } else {
+                match download_and_save_image(client, ext_url, &user_dest_path).await {
+                    Ok(_) => {
+                        update_scrobbles_thumb(state, &item.user_id, is_episode, display_name, &user_served_url).await;
+                        processed_count += 1;
+                        cached_from_existing = true;
+                        tracing::info!(
+                            media = %display_name,
+                            file = %user_filename,
+                            source = %crate::api::ssrf::redact_url_secrets(ext_url),
+                            "Cached external poster URL to user-scoped file"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            media = %display_name,
+                            source = %crate::api::ssrf::redact_url_secrets(ext_url),
+                            error = %e,
+                            "Failed to cache existing external poster URL; falling back to provider search"
+                        );
+                    }
                 }
             }
         }
@@ -265,7 +343,7 @@ async fn process_missing_images_batch(
             Some(poster_url) => {
                 match download_and_save_image(client, &poster_url, &dest_path).await {
                     Ok(_) => {
-                        update_scrobbles_thumb(state, is_episode, display_name, &served_url).await;
+                        update_scrobbles_thumb(state, &item.user_id, is_episode, display_name, &served_url).await;
                         processed_count += 1;
                         tracing::info!(
                             media = %display_name,
@@ -294,6 +372,7 @@ async fn process_missing_images_batch(
 
 async fn update_scrobbles_thumb(
     state: &AppState,
+    user_id: &str,
     is_episode: bool,
     display_name: &str,
     served_url: &str,
@@ -303,7 +382,8 @@ async fn update_scrobbles_thumb(
             r#"
             UPDATE scrobbles
             SET thumb_url = ?
-            WHERE (grandparent_title = ? OR (media_type = 'episode' AND title = ?))
+            WHERE user_id = ?
+              AND (grandparent_title = ? OR (media_type = 'episode' AND title = ?))
               AND (
                   thumb_url IS NULL
                   OR thumb_url = ''
@@ -315,6 +395,7 @@ async fn update_scrobbles_thumb(
             "#,
         )
         .bind(served_url)
+        .bind(user_id)
         .bind(display_name)
         .bind(display_name)
         .execute(&state.pool)
@@ -324,7 +405,8 @@ async fn update_scrobbles_thumb(
             r#"
             UPDATE scrobbles
             SET thumb_url = ?
-            WHERE media_type = 'movie' AND title = ?
+            WHERE user_id = ?
+              AND media_type = 'movie' AND title = ?
               AND (
                   thumb_url IS NULL
                   OR thumb_url = ''
@@ -336,6 +418,7 @@ async fn update_scrobbles_thumb(
             "#,
         )
         .bind(served_url)
+        .bind(user_id)
         .bind(display_name)
         .execute(&state.pool)
         .await;
@@ -482,31 +565,45 @@ async fn search_wikipedia_image(client: &Client, search_term: &str) -> Option<St
 }
 
 async fn download_and_save_image(
-    client: &Client,
+    _client: &Client,
     url: &str,
     dest_path: &FilePath,
 ) -> Result<(), String> {
-    let resp = client
-        .get(url)
+    let safe_url = crate::api::ssrf::validate_public_url(url)?;
+    let public_client = crate::api::ssrf::build_public_http_client(Duration::from_secs(10));
+
+    let resp = public_client
+        .get(safe_url)
         .header(
             "User-Agent",
             "BingeSync/1.0 (https://github.com/dnewsholme/BingeSync)",
         )
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {}", e))?;
+        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         return Err(format!("HTTP error: {}", resp.status()));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read body bytes: {}", e))?;
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.starts_with("image/") {
+        return Err("Response Content-Type is not an image".to_string());
+    }
+
+    let bytes = crate::api::ssrf::read_bounded_bytes(resp, 10 * 1024 * 1024).await?;
 
     if bytes.len() < 500 {
         return Err("Downloaded image too small or empty".to_string());
+    }
+
+    if !has_valid_image_magic(&bytes) {
+        return Err("Downloaded file does not have valid image magic bytes".to_string());
     }
 
     if let Some(parent) = dest_path.parent() {
