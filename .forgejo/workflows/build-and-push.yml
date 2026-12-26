@@ -23,6 +23,8 @@ jobs:
   test:
     name: Run Tests & Coverage
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -95,6 +97,8 @@ jobs:
     name: Security & SAST Scans
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -203,6 +207,9 @@ jobs:
     name: Build & Push Container to Forgejo Packages
     needs: [test, security]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     if: github.event_name != 'pull_request'
     steps:
       - name: Checkout repository
