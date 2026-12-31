@@ -144,14 +144,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 9. Router assembly
     let root_probe_state = state.clone();
-    let app = create_api_router(state)
-        .fallback(assets::static_handler);
+    let app = create_api_router(state).fallback(assets::static_handler);
 
     // Support configurable reverse proxy subpath (e.g. /bingesync)
-    let app = if !config.base_path.is_empty() {
-        let base = config.base_path.trim_end_matches('/').to_string();
+    let app = mount_base_path(app, root_probe_state, &config.base_path);
+
+    // 10. Start server
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    tracing::info!("BingeSync server running on http://{}", bind_addr);
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
+
+    Ok(())
+}
+
+fn mount_base_path(
+    app: axum::Router,
+    root_probe_state: bingesync::api::AppState,
+    base_path: &str,
+) -> axum::Router {
+    if !base_path.is_empty() {
+        let base = base_path.trim_end_matches('/').to_string();
         let redirect_target = format!("{}/", base);
-        tracing::info!(base_path = %base, "Configuring reverse proxy subpath mount with trailing slash redirect");
+        tracing::info!(
+            base_path = %base,
+            "Configuring reverse proxy subpath mount with trailing slash redirect"
+        );
         axum::Router::new()
             .route(
                 "/healthz",
@@ -185,21 +208,135 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     move || async move { axum::response::Redirect::permanent(&redirect_target) }
                 }),
             )
+            .route(
+                &redirect_target,
+                axum::routing::get(assets::static_handler),
+            )
             .nest(&base, app)
     } else {
         app
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
     };
+    use tower::ServiceExt;
 
-    // 10. Start server
-    let bind_addr = format!("{}:{}", config.host, config.port);
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    tracing::info!("BingeSync server running on http://{}", bind_addr);
+    #[tokio::test]
+    async fn test_mount_base_path_serves_trailing_slash_root_and_routes() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite pool");
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            app_url: "https://dnewsholme.co.uk/bingesync".to_string(),
+            base_path: "/bingesync".to_string(),
+            database_url: "sqlite::memory:".to_string(),
+            jwt_secret: "test-secret".to_string(),
+            dev_login_enabled: false,
+            oidc_enabled: false,
+            oidc_issuer_url: None,
+            oidc_client_id: None,
+            oidc_client_secret: None,
+            oidc_redirect_url: None,
+            oidc_admin_group: None,
+            oidc_user_group: None,
+            metadata_source: "tvdb".to_string(),
+            tvdb_api_key: None,
+            tvdb_pin: None,
+            tvdb_base_url: String::new(),
+            tmdb_api_key: None,
+            tmdb_base_url: String::new(),
+            scrobble_threshold_percent: 80,
+            image_cache_dir: "/tmp/bingesync-test-images".to_string(),
+            backup_dir: "/tmp/bingesync-test-backups".to_string(),
+            trusted_proxies: Vec::new(),
+        };
+        let state = bingesync::api::AppState::new(pool, Arc::new(cfg), None);
+        let inner = create_api_router(state.clone()).fallback(assets::static_handler);
+        let router = mount_base_path(inner, state, "/bingesync");
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await?;
+        // 1. /bingesync redirects permanently to /bingesync/
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bingesync")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            "/bingesync/"
+        );
 
-    Ok(())
+        // 2. /bingesync/ returns 200 OK (HTML), not 404
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bingesync/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.starts_with("text/html"), "unexpected content-type: {ct}");
+
+        // 3. /bingesync/history returns 200 OK (SPA fallback)
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bingesync/history")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. /bingesync/livez returns 200 OK
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/bingesync/livez")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. /livez returns 200 OK
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/livez")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }
