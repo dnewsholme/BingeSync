@@ -6746,6 +6746,31 @@ async fn test_weekly_heatmap_matrix_and_wrapped_endpoint() {
     assert_eq!(wrapped_json["longest_movie"]["duration_minutes"], 180);
     assert_eq!(wrapped_json["top_shows"][0]["show_title"], "Succession");
     assert_eq!(wrapped_json["top_movies"][0]["title"], "Oppenheimer");
+
+    // 3. Regression: RFC3339 watch on Dec 31 ('T' > ' ') must be included in 2026 Wrapped
+    sqlx::query(
+        "INSERT INTO scrobbles (id, user_id, media_type, title, year, watched_at, duration_ms) VALUES ('h3', ?, 'movie', 'Interstellar', 2014, '2026-12-31T23:30:00+00:00', 12000000)"
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/stats/wrapped?year=2026")
+        .header(header::AUTHORIZATION, format!("Bearer {}", token))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let wrapped_dec31: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(wrapped_dec31["total_scrobbles"], 3);
+    assert_eq!(wrapped_dec31["total_movies"], 2);
+    assert_eq!(wrapped_dec31["longest_movie"]["title"], "Interstellar");
 }
 
 #[tokio::test]

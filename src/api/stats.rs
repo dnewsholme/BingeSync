@@ -550,56 +550,56 @@ pub async fn get_user_wrapped(
     let current_year = chrono::Datelike::year(&Utc::now());
     let target_year = query.year.unwrap_or(if years.is_empty() { current_year } else { years[0] });
 
-    let start_str = format!("{:04}-01-01 00:00:00", target_year);
-    let end_str = format!("{:04}-12-31 23:59:59", target_year);
+    let start_str = format!("{:04}-01-01", target_year);
+    let next_year_str = format!("{:04}-01-01", target_year + 1);
 
     // 2. Counts and durations
     let total_scrobbles: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM scrobbles WHERE user_id = ? AND watched_at >= ? AND watched_at <= ?"
+        "SELECT COUNT(*) FROM scrobbles WHERE user_id = ? AND watched_at >= ? AND watched_at < ?"
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
 
     let total_movies: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM scrobbles WHERE user_id = ? AND media_type = 'movie' AND watched_at >= ? AND watched_at <= ?"
+        "SELECT COUNT(*) FROM scrobbles WHERE user_id = ? AND media_type = 'movie' AND watched_at >= ? AND watched_at < ?"
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
 
     let total_episodes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM scrobbles WHERE user_id = ? AND media_type = 'episode' AND watched_at >= ? AND watched_at <= ?"
+        "SELECT COUNT(*) FROM scrobbles WHERE user_id = ? AND media_type = 'episode' AND watched_at >= ? AND watched_at < ?"
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
 
     let unique_shows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT grandparent_title) FROM scrobbles WHERE user_id = ? AND media_type = 'episode' AND watched_at >= ? AND watched_at <= ?"
+        "SELECT COUNT(DISTINCT grandparent_title) FROM scrobbles WHERE user_id = ? AND media_type = 'episode' AND watched_at >= ? AND watched_at < ?"
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_one(&state.pool)
     .await
     .unwrap_or(0);
 
     let total_dur_ms: Option<i64> = sqlx::query_scalar(
-        "SELECT SUM(duration_ms) FROM scrobbles WHERE user_id = ? AND watched_at >= ? AND watched_at <= ?"
+        "SELECT SUM(duration_ms) FROM scrobbles WHERE user_id = ? AND watched_at >= ? AND watched_at < ?"
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_one(&state.pool)
     .await
     .unwrap_or(None);
@@ -612,7 +612,7 @@ pub async fn get_user_wrapped(
         r#"
         SELECT substr(watched_at, 1, 10) as dt, COUNT(*) as cnt
         FROM scrobbles
-        WHERE user_id = ? AND watched_at >= ? AND watched_at <= ?
+        WHERE user_id = ? AND watched_at >= ? AND watched_at < ?
         GROUP BY dt
         ORDER BY cnt DESC, dt DESC
         LIMIT 1
@@ -620,7 +620,7 @@ pub async fn get_user_wrapped(
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None);
@@ -635,7 +635,7 @@ pub async fn get_user_wrapped(
         r#"
         SELECT grandparent_title, COUNT(*) as cnt, MAX(thumb_url) as thumb
         FROM scrobbles
-        WHERE user_id = ? AND media_type = 'episode' AND grandparent_title IS NOT NULL AND watched_at >= ? AND watched_at <= ?
+        WHERE user_id = ? AND media_type = 'episode' AND grandparent_title IS NOT NULL AND watched_at >= ? AND watched_at < ?
         GROUP BY grandparent_title
         ORDER BY cnt DESC
         LIMIT 5
@@ -643,7 +643,7 @@ pub async fn get_user_wrapped(
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default()
@@ -660,7 +660,7 @@ pub async fn get_user_wrapped(
         r#"
         SELECT title, COUNT(*) as cnt, MAX(thumb_url) as thumb, MAX(year) as yr
         FROM scrobbles
-        WHERE user_id = ? AND media_type = 'movie' AND watched_at >= ? AND watched_at <= ?
+        WHERE user_id = ? AND media_type = 'movie' AND watched_at >= ? AND watched_at < ?
         GROUP BY title
         ORDER BY cnt DESC
         LIMIT 5
@@ -668,7 +668,7 @@ pub async fn get_user_wrapped(
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default()
@@ -686,14 +686,14 @@ pub async fn get_user_wrapped(
         r#"
         SELECT title, duration_ms, year, thumb_url
         FROM scrobbles
-        WHERE user_id = ? AND media_type = 'movie' AND duration_ms IS NOT NULL AND duration_ms > 0 AND watched_at >= ? AND watched_at <= ?
+        WHERE user_id = ? AND media_type = 'movie' AND duration_ms IS NOT NULL AND duration_ms > 0 AND watched_at >= ? AND watched_at < ?
         ORDER BY duration_ms DESC
         LIMIT 1
         "#
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_optional(&state.pool)
     .await
     .unwrap_or(None)
@@ -706,11 +706,11 @@ pub async fn get_user_wrapped(
 
     // 7. Top Genres, Actors, Directors
     let meta_rows: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT genres, actors, directors FROM scrobbles WHERE user_id = ? AND watched_at >= ? AND watched_at <= ?"
+        "SELECT genres, actors, directors FROM scrobbles WHERE user_id = ? AND watched_at >= ? AND watched_at < ?"
     )
     .bind(&auth.user_id)
     .bind(&start_str)
-    .bind(&end_str)
+    .bind(&next_year_str)
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
